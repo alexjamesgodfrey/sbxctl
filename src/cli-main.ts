@@ -25,7 +25,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
-import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
+import { formatGpu, parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, scheduleReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
@@ -2365,11 +2365,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, ephemeral: { type: "boolean" }, "no-snapshot": { type: "boolean" }, ttl: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, ephemeral: { type: "boolean" }, "no-snapshot": { type: "boolean" }, ttl: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
+      if (v.gpu !== undefined) {
+        try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
+      }
+      let timeoutSeconds: number | undefined
+      if (v.timeout !== undefined) {
+        try { timeoutSeconds = parseDurationSeconds(v.timeout) } catch (cause) { throw fail(text(cause)) }
+      }
+      let idleMinutes: number | undefined
+      if (v["idle-minutes"] !== undefined) {
+        const parsed = Number(v["idle-minutes"].trim())
+        if (!v["idle-minutes"].trim() || !Number.isFinite(parsed) || parsed < 0) {
+          throw fail(`--idle-minutes must be 0 or greater (0 disables idle sleep), not ${JSON.stringify(v["idle-minutes"])}`)
+        }
+        idleMinutes = parsed
+      }
       let ttlSeconds: number | undefined
       if (v.ttl !== undefined) {
         try {
@@ -2403,6 +2418,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+                ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
+                ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+                ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+                ...(v.workdir !== undefined ? { workdir: v.workdir } : {}),
+                ...(v["block-network"] ? { blockNetwork: true } : {}),
+                ...(v["egress-allow"]?.length ? { egressAllow: v["egress-allow"] } : {}),
                 ...(v.ephemeral ? { ephemeral: true } : {}),
                 ...(v["no-snapshot"] ? { noSnapshot: true } : {}),
                 ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
@@ -2621,6 +2642,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const given = values({
         cpu: { type: "string" },
         memory: { type: "string" },
+        gpu: { type: "string" },
         reset: { type: "boolean" },
         "no-wake": { type: "boolean" },
         "wait-setup": { type: "boolean" },
@@ -2630,22 +2652,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const v = given.values
       const [sandboxName, extra] = given.positionals
       if (!sandboxName || extra !== undefined) {
-        throw fail(`usage: ${prog} resize NAME [--cpu N] [--memory M] [--reset] [--no-wake] [--wait-setup] [--no-open] [--json]`)
+        throw fail(`usage: ${prog} resize NAME [--cpu N] [--memory M] [--gpu SPEC] [--reset] [--no-wake] [--wait-setup] [--no-open] [--json]`)
       }
-      if (v.reset && (v.cpu !== undefined || v.memory !== undefined)) {
-        throw fail(`--reset returns ${sandboxName} to its profile's default size; leave out --cpu and --memory with it`)
+      if (v.reset && (v.cpu !== undefined || v.memory !== undefined || v.gpu !== undefined)) {
+        throw fail(`--reset returns ${sandboxName} to its profile's default size; leave out --cpu, --memory, and --gpu with it`)
       }
-      if (!v.reset && v.cpu === undefined && v.memory === undefined) {
-        throw fail(`give --cpu, --memory, or --reset to change ${sandboxName}'s size`)
+      if (!v.reset && v.cpu === undefined && v.memory === undefined && v.gpu === undefined) {
+        throw fail(`give --cpu, --memory, --gpu, or --reset to change ${sandboxName}'s size`)
       }
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
+      if (v.gpu !== undefined) {
+        try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
+      }
       const wake = !v["no-wake"]
       const resized = await quietly(v.json, () =>
         engine((e) =>
           e.resize(sandboxName, {
             ...(cpu !== undefined ? { cpu } : {}),
             ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+            ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
             ...(v.reset ? { reset: true } : {}),
             wake,
             ...(v["wait-setup"] ? { waitSetup: true } : {}),
@@ -3001,7 +3027,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       )
     }
     case "plan": {
-      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
       // Held to what `up` takes, so that a plan answers for the `up` with the same arguments.
       let tags: Record<string, string> | undefined
       try {
@@ -3011,7 +3037,34 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
-      const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}), ...(clone ? { clone } : {}) }))
+      if (v.gpu !== undefined) {
+        try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
+      }
+      let timeoutSeconds: number | undefined
+      if (v.timeout !== undefined) {
+        try { timeoutSeconds = parseDurationSeconds(v.timeout) } catch (cause) { throw fail(text(cause)) }
+      }
+      let idleMinutes: number | undefined
+      if (v["idle-minutes"] !== undefined) {
+        const parsed = Number(v["idle-minutes"].trim())
+        if (!v["idle-minutes"].trim() || !Number.isFinite(parsed) || parsed < 0) {
+          throw fail(`--idle-minutes must be 0 or greater (0 disables idle sleep), not ${JSON.stringify(v["idle-minutes"])}`)
+        }
+        idleMinutes = parsed
+      }
+      const plan = await engine((e) =>
+        e.plan(name(), {
+          ...(v.repo?.length ? { repo: v.repo[0]! } : {}),
+          ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}),
+          ...(clone ? { clone } : {}),
+          ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+          ...(v.workdir !== undefined ? { workdir: v.workdir } : {}),
+          ...(v["block-network"] ? { blockNetwork: true } : {}),
+          ...(v["egress-allow"]?.length ? { egressAllow: v["egress-allow"] } : {}),
+        }),
+      )
       if (v.json) {
         console.log(JSON.stringify({ ...plan, ...(tags ? { tags } : {}) }, null, 2))
         return 0
@@ -3020,7 +3073,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const cloneNote = plan.guest.env.SBX_GIT_CLONE && plan.guest.env.SBX_GIT_CLONE !== "full" ? ` (clone: ${plan.guest.env.SBX_GIT_CLONE})` : ""
       console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}${cloneNote}`)
       if (tags) console.log(`  tags: ${Object.entries(tags).map(([key, value]) => `${key}=${value}`).join(", ")}`)
-      console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
+      const gpuNote = plan.resources.gpu ? `, GPU ${formatGpu(plan.resources)}` : ""
+      const idleNote = plan.resources.idleMinutes !== undefined ? `, idle ${plan.resources.idleMinutes === 0 ? "off" : `${plan.resources.idleMinutes} m`}` : ""
+      console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB${gpuNote}, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}${idleNote}`)
       const layers = plan.image.steps.map((s) => s.id).join(", ")
       console.log(
         plan.image.prebuilt !== undefined

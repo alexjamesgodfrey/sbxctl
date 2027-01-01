@@ -25,6 +25,7 @@ export interface CreateRequest {
   readonly spec: SandboxSpec
   readonly cpu: number
   readonly memoryMiB: number
+  readonly gpu?: string
   readonly timeoutSeconds: number
   readonly region?: string
   /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
@@ -57,6 +58,7 @@ export interface PrepareRequest {
   readonly memoryMiB: number
   readonly timeoutSeconds: number
   readonly region?: string
+  readonly gpu?: string
   readonly reserveKey?: string
 }
 

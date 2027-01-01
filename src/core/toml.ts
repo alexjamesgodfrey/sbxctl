@@ -31,6 +31,7 @@ import { asRead, DEFAULTS_PROFILE, ownerRefusal, scheduleOwnerOf, servedCatalog,
 import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
+import { formatGpu, parseGpu } from "./resources.ts"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
@@ -146,6 +147,7 @@ export const DEFAULTS: Record<string, Section> = {
     idle_minutes: 30,
     keep_snapshots: 2,
     region: "",
+    gpu: "",
     // "" is the provider's default (gVisor); "vm" is a full virtual machine with its own kernel.
     runtime: "",
     // Who sees sandboxes on a control plane: "profile" (everyone admitted) or "owner" (owner + admins only).
@@ -737,6 +739,14 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
   if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
   if (typeof sandbox.self_resize !== "boolean") refuse(`[sandbox] self_resize is true or false, not ${JSON.stringify(sandbox.self_resize)}`)
+  if (typeof sandbox.gpu !== "string") refuse(`[sandbox] gpu is a string (e.g. "T4", "A100:2", or ""), not ${JSON.stringify(sandbox.gpu)}`)
+  let defaultGpu: string | undefined
+  try {
+    const parsed = parseGpu(sandbox.gpu)
+    defaultGpu = parsed ? formatGpu(parsed) : undefined
+  } catch (cause) {
+    refuse(`[sandbox] ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
   if (!isGitCloneMode(c.git!.clone)) refuse(`[git] clone is "full", "thin" or "blobless", not ${JSON.stringify(c.git!.clone)}`)
   const rest = c.sleep!
   // The knowledge store, made when something asks for it: the stored sessions, a start command's results.
@@ -1134,6 +1144,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     idleMinutes: rest.idle_minutes || sandbox.idle_minutes,
     keepSnapshots: sandbox.keep_snapshots,
     ...(sandbox.region ? { region: sandbox.region } : {}),
+    ...(defaultGpu ? { gpu: defaultGpu } : {}),
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),
     visibility: sandbox.visibility as "profile" | "owner",
     ...(Object.keys(tags).length ? { tags } : {}),

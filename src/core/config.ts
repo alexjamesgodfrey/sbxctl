@@ -228,6 +228,7 @@ export interface ProfileInput {
   readonly idleMinutes?: number
   readonly keepSnapshots?: number
   readonly region?: string
+  readonly gpu?: string
   readonly runtime?: "gvisor" | "vm"
   readonly visibility?: "profile" | "owner"
   /** Default tags seeded onto new sandboxes of this profile and shown on the dashboard; `""` clears an inherited default, and per-sandbox `sbx tag` wins. */
@@ -423,6 +424,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (!isGitCloneMode(gitClone)) refuse(`git.clone is "full", "thin" or "blobless", not ${JSON.stringify(gitClone)}`)
   const welcome = { ...defaults.welcome, ...input.welcome }
   const region = pick("region") ?? from("region")
+  const gpu = pick("gpu") ?? from("gpu")
   const runtime = pick("runtime") ?? from("runtime")
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
   const repos = pick("repos") ?? from("repos") ?? []
@@ -501,6 +503,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       idleMinutes: pick("idleMinutes") ?? from("idleMinutes") ?? 30,
       keepSnapshots: pick("keepSnapshots") ?? from("keepSnapshots") ?? 2,
       ...(region ? { region } : {}),
+      ...(gpu ? { gpu } : {}),
       ...(runtime ? { runtime } : {}),
       visibility,
       ...(Object.keys(tags).length ? { tags } : {}),

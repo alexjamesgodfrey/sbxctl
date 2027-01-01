@@ -97,6 +97,41 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(resized.sandbox.resources, SandboxResources(cpu=8.0, memory_mib=16384))
         self.assertEqual(resized.urls[0].url, "https://example.com")
 
+    def test_override_and_resource_param_helpers(self) -> None:
+        from sbxctl._client import _apply_override_params, _apply_resource_params
+
+        params: dict[str, object] = {}
+        _apply_resource_params(params, cpu=4, memory="16G", gpu="A100:2")
+        _apply_override_params(
+            params,
+            timeout=3600,
+            idle_timeout=0,
+            workdir="/task",
+            block_network=True,
+        )
+        self.assertEqual(
+            params,
+            {
+                "cpu": 4,
+                "memory": "16G",
+                "gpu": "A100:2",
+                "timeoutSeconds": 3600,
+                "idleTimeoutSeconds": 0,
+                "workdir": "/task",
+                "blockNetwork": True,
+            },
+        )
+
+        params_str: dict[str, object] = {}
+        _apply_override_params(params_str, sandbox_timeout="2h", idle_timeout="15m", egress_allow=["api.example.com"])
+        self.assertEqual(
+            params_str,
+            {"timeout": "2h", "idleTimeout": "15m", "egressAllow": ["api.example.com"]},
+        )
+
+        with self.assertRaises(ValueError):
+            _apply_override_params({}, timeout=60, sandbox_timeout=120)
+
 
 if __name__ == "__main__":
     unittest.main()

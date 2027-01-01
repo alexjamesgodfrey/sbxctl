@@ -232,10 +232,10 @@ export const ownResize = (words: ReadonlyArray<string>, sandbox: string): boolea
   const named: string[] = []
   for (let i = 1; i < words.length; i++) {
     const word = words[i]!
-    if (word === "--cpu" || word === "--memory") {
+    if (word === "--cpu" || word === "--memory" || word === "--gpu") {
       if (words[i + 1] === undefined || words[i + 1] === "") return false
       i++
-    } else if (word.startsWith("--cpu=") || word.startsWith("--memory=")) {
+    } else if (word.startsWith("--cpu=") || word.startsWith("--memory=") || word.startsWith("--gpu=")) {
       if (!word.slice(word.indexOf("=") + 1)) return false
     } else if (word === "--reset" || word === "--no-wake" || word === "--wait-setup" || word === "--no-open" || word === "--json") continue
     else if (word.startsWith("-")) return false

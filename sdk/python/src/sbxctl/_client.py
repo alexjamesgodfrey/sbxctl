@@ -72,6 +72,7 @@ def _apply_resource_params(
     *,
     cpu: Optional[float | int | str] = None,
     memory: Optional[int | str] = None,
+    gpu: Optional[str] = None,
 ) -> None:
     if cpu is not None:
         params["cpu"] = cpu
@@ -80,6 +81,43 @@ def _apply_resource_params(
             params["memoryMiB"] = int(memory)
         else:
             params["memory"] = memory
+    if gpu is not None:
+        params["gpu"] = gpu
+
+
+def _apply_override_params(
+    params: dict[str, Any],
+    *,
+    timeout: Optional[str | int | float] = None,
+    sandbox_timeout: Optional[str | int | float] = None,
+    idle_timeout: Optional[str | int | float] = None,
+    workdir: Optional[str] = None,
+    block_network: Optional[bool] = None,
+    egress_allow: Optional[Sequence[str]] = None,
+) -> None:
+    if timeout is not None and sandbox_timeout is not None:
+        raise ValueError("pass either timeout or sandbox_timeout, not both")
+    eff_timeout = timeout if timeout is not None else sandbox_timeout
+    if eff_timeout is not None:
+        if isinstance(eff_timeout, str):
+            params["timeout"] = eff_timeout
+        elif isinstance(eff_timeout, (int, float)) and not isinstance(eff_timeout, bool):
+            params["timeoutSeconds"] = eff_timeout
+        else:
+            raise TypeError(f"timeout must be seconds (int/float) or duration string, got {eff_timeout!r}")
+    if idle_timeout is not None:
+        if isinstance(idle_timeout, str):
+            params["idleTimeout"] = idle_timeout
+        elif isinstance(idle_timeout, (int, float)) and not isinstance(idle_timeout, bool):
+            params["idleTimeoutSeconds"] = idle_timeout
+        else:
+            raise TypeError(f"idle_timeout must be seconds (int/float) or duration string, got {idle_timeout!r}")
+    if workdir is not None:
+        params["workdir"] = workdir
+    if block_network is not None:
+        params["blockNetwork"] = bool(block_network)
+    if egress_allow is not None:
+        params["egressAllow"] = list(egress_allow)
 
 
 def _apply_stdin_param(
@@ -271,6 +309,13 @@ class SandboxInstance:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
         ephemeral: Optional[bool] = None,
         no_snapshot: Optional[bool] = None,
         ttl: Optional[str | int] = None,
@@ -298,7 +343,16 @@ class SandboxInstance:
             params["provider"] = provider
         if reserve_key is not None:
             params["reserveKey"] = reserve_key
-        _apply_resource_params(params, cpu=cpu, memory=memory)
+        _apply_resource_params(params, cpu=cpu, memory=memory, gpu=gpu)
+        _apply_override_params(
+            params,
+            timeout=timeout,
+            sandbox_timeout=sandbox_timeout,
+            idle_timeout=idle_timeout,
+            workdir=workdir,
+            block_network=block_network,
+            egress_allow=egress_allow,
+        )
         if ephemeral is not None:
             params["ephemeral"] = ephemeral
         if no_snapshot is not None:
@@ -320,6 +374,7 @@ class SandboxInstance:
         *,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
         reset: bool = False,
         wake: bool = True,
         wait_setup: bool = False,
@@ -328,6 +383,7 @@ class SandboxInstance:
             self.name,
             cpu=cpu,
             memory=memory,
+            gpu=gpu,
             reset=reset,
             wake=wake,
             wait_setup=wait_setup,
@@ -1065,6 +1121,15 @@ class Sandbox:
         snapshot: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         wait_setup: bool = False,
         reset_cmd: Optional[str] = None,
         on_release: str = "reuse",
@@ -1112,6 +1177,15 @@ class Sandbox:
         self.snapshot = snapshot
         self.cpu = cpu
         self.memory = memory
+        self.gpu = gpu
+        self.sandbox_timeout = sandbox_timeout
+        self.idle_timeout = idle_timeout
+        self.workdir = workdir
+        self.block_network = block_network
+        self.egress_allow = tuple(egress_allow) if egress_allow is not None else None
+        self.ephemeral_default = ephemeral
+        self.no_snapshot_default = no_snapshot
+        self.ttl_default = ttl
         self.wait_setup = wait_setup
         self.reset_cmd = reset_cmd
         self.on_release = on_release
@@ -1214,6 +1288,15 @@ class Sandbox:
             snapshot=self.snapshot,
             cpu=self.cpu,
             memory=self.memory,
+            gpu=self.gpu,
+            sandbox_timeout=self.sandbox_timeout,
+            idle_timeout=self.idle_timeout,
+            workdir=self.workdir,
+            block_network=self.block_network,
+            egress_allow=self.egress_allow,
+            ephemeral=self.ephemeral_default,
+            no_snapshot=self.no_snapshot_default,
+            ttl=self.ttl_default,
             wait_setup=self.wait_setup,
             reset_cmd=self.reset_cmd,
             on_release=self.on_release,
@@ -1579,6 +1662,13 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
         ephemeral: Optional[bool] = None,
         no_snapshot: Optional[bool] = None,
         ttl: Optional[str | int] = None,
@@ -1587,6 +1677,8 @@ class Sandbox:
         pair: bool = False,
         open: bool = False,
     ) -> SandboxInstance:
+        if timeout is not None and sandbox_timeout is not None:
+            raise ValueError("pass either timeout or sandbox_timeout, not both")
         params: dict[str, Any] = {
             "name": name,
             "waitSetup": self.wait_setup if wait_setup is None else wait_setup,
@@ -1602,6 +1694,17 @@ class Sandbox:
         eff_reserve_key = self._resolve_reserve_key(reserve_key)
         eff_cpu = self.cpu if cpu is None else cpu
         eff_memory = self.memory if memory is None else memory
+        eff_gpu = self.gpu if gpu is None else gpu
+        eff_timeout = (timeout if timeout is not None else sandbox_timeout)
+        if eff_timeout is None:
+            eff_timeout = self.sandbox_timeout
+        eff_idle = self.idle_timeout if idle_timeout is None else idle_timeout
+        eff_workdir = self.workdir if workdir is None else workdir
+        eff_block_network = self.block_network if block_network is None else block_network
+        eff_egress_allow = self.egress_allow if egress_allow is None else egress_allow
+        eff_ephemeral = self.ephemeral_default if ephemeral is None else ephemeral
+        eff_no_snapshot = self.no_snapshot_default if no_snapshot is None else no_snapshot
+        eff_ttl = self.ttl_default if ttl is None else ttl
         merged_tags = {**(self.tags or {}), **({str(k): str(v) for k, v in tags.items()} if tags else {})}
         if p is not None:
             params["profile"] = p
@@ -1617,13 +1720,21 @@ class Sandbox:
             params["snapshot"] = eff_snapshot
         if eff_reserve_key is not None:
             params["reserveKey"] = eff_reserve_key
-        _apply_resource_params(params, cpu=eff_cpu, memory=eff_memory)
-        if ephemeral is not None:
-            params["ephemeral"] = ephemeral
-        if no_snapshot is not None:
-            params["noSnapshot"] = no_snapshot
-        if ttl is not None:
-            params["ttl"] = ttl
+        _apply_resource_params(params, cpu=eff_cpu, memory=eff_memory, gpu=eff_gpu)
+        _apply_override_params(
+            params,
+            timeout=eff_timeout,
+            idle_timeout=eff_idle,
+            workdir=eff_workdir,
+            block_network=eff_block_network,
+            egress_allow=eff_egress_allow,
+        )
+        if eff_ephemeral is not None:
+            params["ephemeral"] = eff_ephemeral
+        if eff_no_snapshot is not None:
+            params["noSnapshot"] = eff_no_snapshot
+        if eff_ttl is not None:
+            params["ttl"] = eff_ttl
         if merged_tags:
             params["tags"] = merged_tags
         data = self._call("sandbox.up", params)
@@ -1644,6 +1755,13 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
         ephemeral: Optional[bool] = None,
         no_snapshot: Optional[bool] = None,
         ttl: Optional[str | int] = None,
@@ -1665,6 +1783,13 @@ class Sandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            gpu=gpu,
+            timeout=timeout,
+            sandbox_timeout=sandbox_timeout,
+            idle_timeout=idle_timeout,
+            workdir=workdir,
+            block_network=block_network,
+            egress_allow=egress_allow,
             ephemeral=ephemeral,
             no_snapshot=no_snapshot,
             ttl=ttl,
@@ -1691,6 +1816,13 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
         ephemeral: Optional[bool] = None,
         no_snapshot: Optional[bool] = None,
         ttl: Optional[str | int] = None,
@@ -1711,6 +1843,13 @@ class Sandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            gpu=gpu,
+            timeout=timeout,
+            sandbox_timeout=sandbox_timeout,
+            idle_timeout=idle_timeout,
+            workdir=workdir,
+            block_network=block_network,
+            egress_allow=egress_allow,
             ephemeral=ephemeral,
             no_snapshot=no_snapshot,
             ttl=ttl,
@@ -1721,12 +1860,49 @@ class Sandbox:
             open=open,
         )
 
+    def plan(
+        self,
+        name: str,
+        *,
+        profile: Optional[str] = None,
+        provider: Optional[str] = None,
+        repo: Optional[str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"name": name}
+        p = self._profile(profile)
+        prov = self._provider(provider)
+        if p is not None:
+            params["profile"] = p
+        if prov is not None:
+            params["provider"] = prov
+        if repo is not None:
+            params["repo"] = repo
+        _apply_resource_params(params, gpu=gpu)
+        _apply_override_params(
+            params,
+            timeout=timeout,
+            sandbox_timeout=sandbox_timeout,
+            idle_timeout=idle_timeout,
+            workdir=workdir,
+            block_network=block_network,
+            egress_allow=egress_allow,
+        )
+        return dict(self._call("sandbox.plan", params))
+
     def resize(
         self,
         name: str,
         *,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
         reset: bool = False,
         wake: bool = True,
         wait_setup: bool = False,
@@ -1738,7 +1914,7 @@ class Sandbox:
             "wake": wake,
             "waitSetup": wait_setup,
         }
-        _apply_resource_params(params, cpu=cpu, memory=memory)
+        _apply_resource_params(params, cpu=cpu, memory=memory, gpu=gpu)
         p = self._profile(profile)
         if p is not None:
             params["profile"] = p
@@ -1838,6 +2014,13 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
         ephemeral: Optional[bool] = None,
         no_snapshot: Optional[bool] = None,
         ttl: Optional[str | int] = None,
@@ -1849,7 +2032,7 @@ class Sandbox:
         if on_exit not in ("rm", "sleep", "keep"):
             raise ValueError(f"on_exit must be 'rm', 'sleep', or 'keep', got {on_exit!r}")
         merged_mounts = merge_mounts(self.mounts, mounts)
-        eff_ephemeral = (on_exit == "rm") if ephemeral is None else ephemeral
+        eff_ephemeral = (on_exit == "rm") if (ephemeral is None and self.ephemeral_default is None) else ephemeral
         box = self._up_raw(
             name or _auto_name(prefix),
             profile=profile,
@@ -1861,6 +2044,13 @@ class Sandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            gpu=gpu,
+            timeout=timeout,
+            sandbox_timeout=sandbox_timeout,
+            idle_timeout=idle_timeout,
+            workdir=workdir,
+            block_network=block_network,
+            egress_allow=egress_allow,
             ephemeral=eff_ephemeral,
             no_snapshot=no_snapshot,
             ttl=ttl,
@@ -1955,6 +2145,16 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         wait_setup: Optional[bool] = None,
         on_release: Optional[str] = None,
         on_exit: Optional[str] = None,
@@ -1968,6 +2168,9 @@ class Sandbox:
         resume: bool = False,
         prefix: str = "pool",
     ) -> SandboxPool:
+        if timeout is not None and sandbox_timeout is not None:
+            raise ValueError("pass either timeout or sandbox_timeout, not both")
+        eff_timeout = timeout if timeout is not None else sandbox_timeout
         merged_tags = {**(self.tags or {}), **(tags or {})} or None
         return SandboxPool(
             self,
@@ -1982,6 +2185,15 @@ class Sandbox:
             reserve_key=self._resolve_reserve_key(reserve_key),
             cpu=self.cpu if cpu is None else cpu,
             memory=self.memory if memory is None else memory,
+            gpu=self.gpu if gpu is None else gpu,
+            timeout=self.sandbox_timeout if eff_timeout is None else eff_timeout,
+            idle_timeout=self.idle_timeout if idle_timeout is None else idle_timeout,
+            workdir=self.workdir if workdir is None else workdir,
+            block_network=self.block_network if block_network is None else block_network,
+            egress_allow=self.egress_allow if egress_allow is None else egress_allow,
+            ephemeral=self.ephemeral_default if ephemeral is None else ephemeral,
+            no_snapshot=self.no_snapshot_default if no_snapshot is None else no_snapshot,
+            ttl=self.ttl_default if ttl is None else ttl,
             wait_setup=self.wait_setup if wait_setup is None else wait_setup,
             on_release=self.on_release if on_release is None else on_release,
             on_exit=self.pool_on_exit if on_exit is None else on_exit,
@@ -2033,6 +2245,15 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
@@ -2076,6 +2297,15 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
@@ -2123,6 +2353,15 @@ class Sandbox:
                 reserve_key=reserve_key,
                 cpu=self.cpu if cpu is None else cpu,
                 memory=self.memory if memory is None else memory,
+                gpu=self.gpu if gpu is None else gpu,
+                sandbox_timeout=self.sandbox_timeout if sandbox_timeout is None else sandbox_timeout,
+                idle_timeout=self.idle_timeout if idle_timeout is None else idle_timeout,
+                workdir=self.workdir if workdir is None else workdir,
+                block_network=self.block_network if block_network is None else block_network,
+                egress_allow=self.egress_allow if egress_allow is None else egress_allow,
+                ephemeral=self.ephemeral_default if ephemeral is None else ephemeral,
+                no_snapshot=self.no_snapshot_default if no_snapshot is None else no_snapshot,
+                ttl=self.ttl_default if ttl is None else ttl,
                 tags=merged_tags,
                 wait_setup=self.wait_setup if wait_setup is None else wait_setup,
                 on_exit=on_exit,

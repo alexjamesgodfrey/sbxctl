@@ -60,7 +60,7 @@ export const outboundRoutes = (
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images", "egress.allowlist",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images", "egress.allowlist", "gpu",
 ])
 
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
@@ -656,6 +656,9 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           Effect.tryPromise({
             try: async () => {
               const { spec } = request
+              if (request.gpu && spec.runtime === "vm") {
+                throw new SbxError({ message: `Modal does not support GPUs (${request.gpu}) with runtime = "vm"; remove runtime = "vm" or omit --gpu` })
+              }
               const { OutboundPolicy, OutboundRoute } = await loadModal()
               const tok = request.prepared?.token as Partial<ModalPrepared> | undefined
               const matchingPrepared =
@@ -688,6 +691,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 env: { ...spec.env },
                 ...modalCpu(request.cpu, options.cpuReserved, spec.runtime),
                 memoryMiB: request.memoryMiB,
+                ...(request.gpu ? { gpu: request.gpu } : {}),
                 timeoutMs: request.timeoutSeconds * 1000,
                 ...(request.region ? { regions: [request.region] } : {}),
                 ...(spec.runtime ? { runtime: spec.runtime } : {}),

@@ -91,6 +91,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.idle_minutes": "minutes without use before a sandbox sleeps; [sleep] idle_minutes wins when it is set",
   "sandbox.keep_snapshots": "snapshots kept per sandbox",
   "sandbox.region": "where sandboxes run; \"\" is the provider's choice (refused on exe.dev)",
+  "sandbox.gpu": "GPU accelerator requested for sandboxes (e.g. \"T4\", \"L4\", \"A10G\", \"L40S\", \"A100\", \"A100-80GB\", \"H100\", \"H200\", \"B200\", \"any\", optional :1..:8 count); \"\" or \"none\" for CPU only. Requires a provider with capability \"gpu\" (Modal, Docker)",
   "sandbox.runtime": "\"\" is the provider's default (gVisor on Modal); \"vm\" is a full virtual machine with its own kernel",
   "sandbox.visibility": "who sees sandboxes through a shared control plane: \"profile\" (default, every admitted user) or \"owner\" (only each sandbox's owner and admins)",
   "sandbox.max_depth": "maximum nesting depth allowed for `sbx spawn` sub-agents (0 to 5, default 0 disables sub-agent spawning)",

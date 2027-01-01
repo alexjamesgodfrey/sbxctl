@@ -21,7 +21,7 @@ import { ownCommit } from "./core/pin.ts"
 import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError, type FileWriteStream } from "./core/provider.ts"
 import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
-import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
+import { parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 import { parseTag, tagKey, tagsOf } from "./core/tags.ts"
@@ -140,6 +140,59 @@ const optMemoryParam = (params: Record<string, unknown>): number | undefined => 
   } catch (cause) {
     throw rpcError(-32602, "invalid_params", text(cause))
   }
+}
+
+const optGpuParam = (params: Record<string, unknown>): string | undefined => {
+  const v = optString(params, "gpu")
+  if (v === undefined) return undefined
+  try {
+    parseGpu(v)
+    return v
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optTimeoutSecondsParam = (params: Record<string, unknown>): number | undefined => {
+  const raw = params.timeoutSeconds ?? params.timeout
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    throw rpcError(-32602, "invalid_params", "timeout must be a duration string (e.g. 30m) or positive number of seconds")
+  }
+  try {
+    return parseDurationSeconds(raw)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optIdleMinutesParam = (params: Record<string, unknown>): number | undefined => {
+  const hasMinutes = params.idleMinutes !== undefined && params.idleMinutes !== null
+  const rawTimeout = params.idleTimeout ?? params.idleTimeoutSeconds
+  const hasTimeout = rawTimeout !== undefined && rawTimeout !== null
+  if (hasMinutes && hasTimeout) {
+    throw rpcError(-32602, "invalid_params", "pass either idleMinutes or idleTimeout/idleTimeoutSeconds, not both")
+  }
+  if (hasMinutes) {
+    const v = params.idleMinutes
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+      throw rpcError(-32602, "invalid_params", "idleMinutes must be a non-negative finite number")
+    }
+    return v
+  }
+  if (hasTimeout) {
+    if (rawTimeout === 0) return 0
+    if (typeof rawTimeout === "string" && /^0(?:\.0+)?(?:s|m|h)?$/i.test(rawTimeout.trim())) return 0
+    if (typeof rawTimeout !== "number" && typeof rawTimeout !== "string") {
+      throw rpcError(-32602, "invalid_params", "idleTimeout must be 0, a duration string (e.g. 10m), or non-negative seconds")
+    }
+    try {
+      return parseDurationSeconds(rawTimeout) / 60
+    } catch (cause) {
+      throw rpcError(-32602, "invalid_params", text(cause))
+    }
+  }
+  return undefined
 }
 
 const formatUrls = (urls: ReadonlyArray<{ name: string; url: string }>) =>
@@ -722,6 +775,12 @@ export const runBridge = async (): Promise<number> => {
         const open = optBool(params, "open") ?? false
         const cpu = optCpuParam(params)
         const memoryMiB = optMemoryParam(params)
+        const gpu = optGpuParam(params)
+        const timeoutSeconds = optTimeoutSecondsParam(params)
+        const idleMinutes = optIdleMinutesParam(params)
+        const workdir = optString(params, "workdir")
+        const blockNetwork = optBool(params, "blockNetwork")
+        const egressAllow = optStringArray(params, "egressAllow")
         const ephemeral = optBool(params, "ephemeral")
         const noSnapshot = optBool(params, "noSnapshot")
         const rawTtl = params.ttlSeconds ?? params.ttl
@@ -764,6 +823,12 @@ export const runBridge = async (): Promise<number> => {
                 ...(reserveKey !== undefined ? { reserveKey } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+                ...(gpu !== undefined ? { gpu } : {}),
+                ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+                ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+                ...(workdir !== undefined ? { workdir } : {}),
+                ...(blockNetwork !== undefined ? { blockNetwork } : {}),
+                ...(egressAllow !== undefined ? { egressAllow } : {}),
                 ...(ephemeral !== undefined ? { ephemeral } : {}),
                 ...(noSnapshot !== undefined ? { noSnapshot } : {}),
                 ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
@@ -864,14 +929,15 @@ export const runBridge = async (): Promise<number> => {
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const cpu = optCpuParam(params)
         const memoryMiB = optMemoryParam(params)
+        const gpu = optGpuParam(params)
         const reset = optBool(params, "reset") ?? false
         const wake = optBool(params, "wake") ?? true
         const waitSetup = optBool(params, "waitSetup") ?? false
-        if (reset && (cpu !== undefined || memoryMiB !== undefined)) {
-          throw rpcError(-32602, "invalid_params", "reset cannot be combined with cpu or memory")
+        if (reset && (cpu !== undefined || memoryMiB !== undefined || gpu !== undefined)) {
+          throw rpcError(-32602, "invalid_params", "reset cannot be combined with cpu, memory, or gpu")
         }
-        if (!reset && cpu === undefined && memoryMiB === undefined) {
-          throw rpcError(-32602, "invalid_params", "give cpu, memory, or reset: true")
+        if (!reset && cpu === undefined && memoryMiB === undefined && gpu === undefined) {
+          throw rpcError(-32602, "invalid_params", "give cpu, memory, gpu, or reset: true")
         }
         const resized = await withEngine(
           root,
@@ -880,6 +946,7 @@ export const runBridge = async (): Promise<number> => {
             e.resize(name, {
               ...(cpu !== undefined ? { cpu } : {}),
               ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+              ...(gpu !== undefined ? { gpu } : {}),
               ...(reset ? { reset: true } : {}),
               wake,
               ...(waitSetup ? { waitSetup: true } : {}),
@@ -933,10 +1000,31 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const repo = optString(params, "repo")
+        const gpu = optGpuParam(params)
+        const timeoutSeconds = optTimeoutSecondsParam(params)
+        const idleMinutes = optIdleMinutesParam(params)
+        const workdir = optString(params, "workdir")
+        const blockNetwork = optBool(params, "blockNetwork")
+        const egressAllow = optStringArray(params, "egressAllow")
         const askedProvider = optString(params, "provider")
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const providerName = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
-        return await withEngine(root, profileName, (e) => e.plan(name, repo ? { repo } : {}), providerName, id)
+        return await withEngine(
+          root,
+          profileName,
+          (e) =>
+            e.plan(name, {
+              ...(repo ? { repo } : {}),
+              ...(gpu !== undefined ? { gpu } : {}),
+              ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+              ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+              ...(workdir !== undefined ? { workdir } : {}),
+              ...(blockNetwork !== undefined ? { blockNetwork } : {}),
+              ...(egressAllow !== undefined ? { egressAllow } : {}),
+            }),
+          providerName,
+          id,
+        )
       }
       case "sandbox.setup": {
         const root = await getRoot()
