@@ -111,7 +111,7 @@ class BinaryResolutionTests(unittest.TestCase):
             root = Path(td)
             guest_sbx = root / "sbx"
             guest_sbx.write_text(
-                "#!/bin/sh\necho 'sbx (inside a sandbox): the sandbox\\'s own sbx'\n",
+                "#!/bin/sh\necho \"sbx (inside a sandbox): the sandbox's own sbx\"\n",
                 encoding="utf-8",
             )
             guest_sbx.chmod(0o755)
@@ -121,6 +121,7 @@ class BinaryResolutionTests(unittest.TestCase):
             clean_env = {k: v for k, v in os.environ.items() if k != "SBX_BIN"}
             with (
                 mock.patch.object(binary_mod, "__file__", str(fake_mod)),
+                mock.patch.object(binary_mod, "is_in_sandbox", return_value=False),
                 mock.patch.dict(os.environ, clean_env, clear=True),
                 mock.patch("shutil.which", side_effect=lambda n: str(guest_sbx) if n == "sbx" else None),
             ):
