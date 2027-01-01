@@ -234,7 +234,8 @@ class HttpControlTransportTests(unittest.TestCase):
                 self.assertFalse(closed["aborted"])
 
                 chunks = list(transport.stream("file.read.stream", {"name": "box1", "path": "/tmp/s.bin", "chunkSize": 4096}))
-                rebuilt = b"".join(base64.b64decode(d) for k, d in chunks if k == "data")
+                self.assertEqual(chunks[-1], ("result", {"path": "/tmp/s.bin", "size": len(part1) + len(part2)}))
+                rebuilt = b"".join(base64.b64decode(d) for k, (sname, d) in chunks[:-1] if k == "chunk" and sname == "data")
                 self.assertEqual(rebuilt, part1 + part2)
 
                 # Exec (sync + streaming + binary stdin wrapping)
@@ -242,15 +243,27 @@ class HttpControlTransportTests(unittest.TestCase):
                 self.assertEqual(exec_res, {"code": 0, "stdout": "hi world", "stderr": "note\n"})
                 self.assertIn("base64 -d | sh -c", seen_argv[-1][-1])
                 streamed = list(transport.stream("sandbox.exec", {"name": "box1", "command": "echo hi"}))
-                self.assertEqual(streamed, [("stdout", "hi "), ("stderr", "note\n"), ("stdout", "world")])
+                self.assertEqual(
+                    streamed,
+                    [
+                        ("chunk", ("stdout", "hi ")),
+                        ("chunk", ("stderr", "note\n")),
+                        ("chunk", ("stdout", "world")),
+                        ("result", {"code": 0, "stdout": "hi world", "stderr": "note\n"}),
+                    ],
+                )
 
-                # Image build + up with image spec + reserve + image rm
-                up_res = transport.call("sandbox.up", {"name": "box1", "image": {"base": "debian:bookworm", "commands": ["echo hi"]}})
+                # Image build + up with image spec + numeric ttl normalization + reserve + image rm
+                up_res = transport.call("sandbox.up", {"name": "box1", "image": {"base": "debian:bookworm", "commands": ["echo hi"]}, "ttl": 3600})
                 self.assertEqual(up_res["sandbox"]["name"], "box1")
                 self.assertIn("--image-id", seen_argv[-1])
                 self.assertIn("img-123", seen_argv[-1])
-                res_created = transport.call("reserve.create", {"count": 2, "image": {"base": "debian:bookworm"}})
+                ttl_idx = seen_argv[-1].index("--ttl")
+                self.assertEqual(seen_argv[-1][ttl_idx + 1], "3600s")
+                res_created = transport.call("reserve.create", {"count": 2, "ttl": 1800, "image": {"base": "debian:bookworm"}})
                 self.assertEqual(res_created["id"], "res-1")
+                res_ttl_idx = seen_argv[-1].index("--ttl")
+                self.assertEqual(seen_argv[-1][res_ttl_idx + 1], "1800s")
                 self.assertTrue(transport.call("image.rm", {"imageId": "img-123"})["removed"])
 
                 # Error mappings
@@ -310,6 +323,65 @@ class HttpControlTransportTests(unittest.TestCase):
                 finally:
                     tr.close()
 
+    def test_sync_sandbox_end_to_end_http_streams_and_guest_token_ping(self) -> None:
+        files: dict[str, bytes] = {}
+        hit_paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            hit_paths.append(path)
+            if path == "/v1":
+                return httpx.Response(200, json={"name": "sbxctl", "version": "0.5.119", "profiles": ["dev"], "defaultProfile": "dev", "signIn": {"kind": "oidc"}})
+            if path == "/v1/me":
+                return httpx.Response(401, json={"error": "that token can't be read"})
+            if path == "/v1/files" and request.method == "PUT":
+                remote = request.url.params["path"]
+                body = request.read()
+                files[remote] = body
+                return httpx.Response(200, json={"ok": True, "path": remote, "size": len(body)})
+            if path == "/v1/files" and request.method == "GET":
+                remote = request.url.params["path"]
+                if remote not in files:
+                    return httpx.Response(404, json={"error": f"no such file: {remote}"})
+                return httpx.Response(200, content=files[remote], headers={"content-type": "application/octet-stream"})
+            if path == "/v1/run":
+                return httpx.Response(200, content=_ndjson({"out": "hi"}, {"err": "warn\n"}, {"out": "\n"}, {"exit": 0}))
+            return httpx.Response(404, json={"error": "nope"})
+
+        with tempfile.TemporaryDirectory() as td:
+            sbx = Sandbox(profile="dev", control_url="http://127.0.0.1:8321", token="v1.guest.token", state_dir=td)
+            sbx._transport = SyncHttpControlTransport(
+                url="http://127.0.0.1:8321",
+                token="v1.guest.token",
+                state_dir=td,
+                env={"SBX_TOKEN": "", "SBX_GUEST_TOKEN_FILE": str(Path(td) / "no-token")},
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                ping = sbx.ping()
+                self.assertTrue(ping["ok"])
+                self.assertNotIn("/v1/me", hit_paths)
+
+                inst = sbx.instance("box1")
+                inst.write_file("/workspace/small.txt", "hello world")
+                self.assertEqual(inst.read_file("/workspace/small.txt"), "hello world")
+
+                large = b"\x00\x01\xfe\xff" * 300_000  # 1,200,000 B (>1 MiB streaming path)
+                inst.write_bytes("/workspace/large.bin", large)
+                self.assertEqual(inst.read_bytes("/workspace/large.bin"), large)
+
+                out_chunks: list[str] = []
+                err_chunks: list[str] = []
+                res = inst.run(["echo", "hi"], on_stdout=out_chunks.append, on_stderr=err_chunks.append)
+                self.assertEqual(res.code, 0)
+                self.assertEqual(res.stdout, "hi\n")
+                self.assertEqual(res.stderr, "warn\n")
+                self.assertEqual(out_chunks, ["hi", "\n"])
+                self.assertEqual(err_chunks, ["warn\n"])
+                self.assertEqual(list(inst.stream("echo hi")), ["hi", "\n"])
+            finally:
+                sbx.close()
+
 
 class AsyncHttpControlTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_async_streaming_and_exec(self) -> None:
@@ -349,15 +421,90 @@ class AsyncHttpControlTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(closed["size"], len(payload))
 
                 collected = bytearray()
-                async for kind, data in transport.stream("file.read.stream", {"name": "box1", "path": "/tmp/a.bin", "chunkSize": 4096}):
-                    self.assertEqual(kind, "data")
-                    collected.extend(base64.b64decode(data))
+                result_ev = None
+                async for kind, ev_payload in transport.stream("file.read.stream", {"name": "box1", "path": "/tmp/a.bin", "chunkSize": 4096}):
+                    if kind == "chunk":
+                        stream_name, data = ev_payload
+                        self.assertEqual(stream_name, "data")
+                        collected.extend(base64.b64decode(data))
+                    elif kind == "result":
+                        result_ev = ev_payload
+                    else:
+                        self.fail(f"unexpected event kind: {kind}")
                 self.assertEqual(bytes(collected), payload)
+                self.assertEqual(result_ev, {"path": "/tmp/a.bin", "size": len(payload)})
 
                 streamed = [ev async for ev in transport.stream("sandbox.exec", {"name": "box1", "command": "echo ok"})]
-                self.assertEqual(streamed, [("stdout", "ok"), ("stderr", "e")])
+                self.assertEqual(
+                    streamed,
+                    [
+                        ("chunk", ("stdout", "ok")),
+                        ("chunk", ("stderr", "e")),
+                        ("result", {"code": 0, "stdout": "ok", "stderr": "e"}),
+                    ],
+                )
             finally:
                 await transport.aclose()
+
+    async def test_async_sandbox_end_to_end_http_streams_and_guest_token_ping(self) -> None:
+        files: dict[str, bytes] = {}
+        hit_paths: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            hit_paths.append(path)
+            if path == "/v1":
+                return httpx.Response(200, json={"name": "sbxctl", "version": "0.5.119", "profiles": ["dev"], "defaultProfile": "dev", "signIn": {"kind": "oidc"}})
+            if path == "/v1/me":
+                return httpx.Response(401, json={"error": "that token can't be read"})
+            if path == "/v1/files" and request.method == "PUT":
+                remote = request.url.params["path"]
+                body = await request.aread()
+                files[remote] = body
+                return httpx.Response(200, json={"ok": True, "path": remote, "size": len(body)})
+            if path == "/v1/files" and request.method == "GET":
+                remote = request.url.params["path"]
+                if remote not in files:
+                    return httpx.Response(404, json={"error": f"no such file: {remote}"})
+                return httpx.Response(200, content=files[remote], headers={"content-type": "application/octet-stream"})
+            if path == "/v1/run":
+                return httpx.Response(200, content=_ndjson({"out": "hi"}, {"err": "warn\n"}, {"out": "\n"}, {"exit": 0}))
+            return httpx.Response(404, json={"error": "nope"})
+
+        with tempfile.TemporaryDirectory() as td:
+            sbx = AsyncSandbox(profile="dev", control_url="http://127.0.0.1:8321", token="v1.guest.token", state_dir=td)
+            sbx._transport = AsyncHttpControlTransport(
+                url="http://127.0.0.1:8321",
+                token="v1.guest.token",
+                state_dir=td,
+                env={"SBX_TOKEN": "", "SBX_GUEST_TOKEN_FILE": str(Path(td) / "no-token")},
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                ping = await sbx.ping()
+                self.assertTrue(ping["ok"])
+                self.assertNotIn("/v1/me", hit_paths)
+
+                inst = sbx.instance("box1")
+                await inst.write_file("/workspace/small.txt", "hello world")
+                self.assertEqual(await inst.read_file("/workspace/small.txt"), "hello world")
+
+                large = b"\x00\x01\xfe\xff" * 300_000  # 1,200,000 B (>1 MiB streaming path)
+                await inst.write_bytes("/workspace/large.bin", large)
+                self.assertEqual(await inst.read_bytes("/workspace/large.bin"), large)
+
+                out_chunks: list[str] = []
+                err_chunks: list[str] = []
+                res = await inst.run(["echo", "hi"], on_stdout=out_chunks.append, on_stderr=err_chunks.append)
+                self.assertEqual(res.code, 0)
+                self.assertEqual(res.stdout, "hi\n")
+                self.assertEqual(res.stderr, "warn\n")
+                self.assertEqual(out_chunks, ["hi", "\n"])
+                self.assertEqual(err_chunks, ["warn\n"])
+                streamed = [c async for c in inst.stream("echo hi")]
+                self.assertEqual(streamed, ["hi", "\n"])
+            finally:
+                await sbx.aclose()
 
 
 if __name__ == "__main__":

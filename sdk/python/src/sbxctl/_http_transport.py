@@ -354,7 +354,7 @@ def _build_up_argv(params: Mapping[str, Any], *, image_id: Optional[str]) -> lis
     if params.get("ttlSeconds") is not None:
         argv.extend(["--ttl", _format_duration_param(params["ttlSeconds"])])
     elif params.get("ttl") is not None:
-        argv.extend(["--ttl", str(params["ttl"])])
+        argv.extend(["--ttl", _format_duration_param(params["ttl"])])
     tags = params.get("tags")
     if isinstance(tags, Mapping):
         for k, v in tags.items():
@@ -884,7 +884,9 @@ class SyncHttpControlTransport:
 
         if method == "ping":
             about = self._request_json("GET", "/v1", timeout=timeout)
-            if about.get("signIn") is not None or self._auth_headers():
+            headers = self._auth_headers()
+            is_sandbox_token = headers.get("Authorization", "").startswith("Bearer v1.")
+            if not is_sandbox_token and (about.get("signIn") is not None or headers):
                 self._request_json("GET", "/v1/me", timeout=timeout)
             return {
                 "ok": True,
@@ -1074,7 +1076,7 @@ class SyncHttpControlTransport:
             image_id = self._resolve_image_id(p, timeout)
             argv = [*_provider_prefix(p), "reserve", "--count", str(int(p["count"]))]
             if p.get("ttl") is not None:
-                argv.extend(["--ttl", str(p["ttl"])])
+                argv.extend(["--ttl", _format_duration_param(p["ttl"])])
             if p.get("wait"):
                 argv.append("--wait")
             if p.get("warm"):
@@ -1156,12 +1158,13 @@ class SyncHttpControlTransport:
                     for chunk in resp.iter_bytes(chunk_size):
                         if chunk:
                             total += len(chunk)
-                            yield ("data", base64.b64encode(chunk).decode("ascii"))
+                            yield ("chunk", ("data", base64.b64encode(chunk).decode("ascii")))
             except httpx.TimeoutException as exc:
                 raise SbxTimeoutError(f"GET /v1/files timed out: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise SbxBridgeError(f"could not reach control plane at {self._url}: {exc}") from exc
-            return {"path": str(p["path"]), "size": total}
+            yield ("result", {"path": str(p["path"]), "size": total})
+            return
 
         if method == "sandbox.exec":
             argv, stdin = _build_exec_argv(p)
@@ -1191,11 +1194,11 @@ class SyncHttpControlTransport:
                         if "out" in ev:
                             chunk = str(ev["out"])
                             out_parts.append(chunk)
-                            yield ("stdout", chunk)
+                            yield ("chunk", ("stdout", chunk))
                         if "err" in ev:
                             chunk = str(ev["err"])
                             err_parts.append(chunk)
-                            yield ("stderr", chunk)
+                            yield ("chunk", ("stderr", chunk))
                         if "error" in ev:
                             raise _classify_message_error(str(ev["error"]))
                         if "exit" in ev:
@@ -1204,7 +1207,8 @@ class SyncHttpControlTransport:
                 raise SbxTimeoutError(f"POST /v1/run timed out: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise SbxBridgeError(f"could not reach control plane at {self._url}: {exc}") from exc
-            return {"code": 0 if exit_code is None else exit_code, "stdout": "".join(out_parts), "stderr": "".join(err_parts)}
+            yield ("result", {"code": 0 if exit_code is None else exit_code, "stdout": "".join(out_parts), "stderr": "".join(err_parts)})
+            return
 
         raise SbxUnsupportedError(f"streaming RPC method not supported over HTTP: {method}")
 
@@ -1430,7 +1434,9 @@ class AsyncHttpControlTransport:
 
         if method == "ping":
             about = await self._request_json("GET", "/v1", timeout=timeout)
-            if about.get("signIn") is not None or await self._auth_headers():
+            headers = await self._auth_headers()
+            is_sandbox_token = headers.get("Authorization", "").startswith("Bearer v1.")
+            if not is_sandbox_token and (about.get("signIn") is not None or headers):
                 await self._request_json("GET", "/v1/me", timeout=timeout)
             return {
                 "ok": True,
@@ -1609,7 +1615,7 @@ class AsyncHttpControlTransport:
             image_id = await self._resolve_image_id(p, timeout)
             argv = [*_provider_prefix(p), "reserve", "--count", str(int(p["count"]))]
             if p.get("ttl") is not None:
-                argv.extend(["--ttl", str(p["ttl"])])
+                argv.extend(["--ttl", _format_duration_param(p["ttl"])])
             if p.get("wait"):
                 argv.append("--wait")
             if p.get("warm"):
@@ -1687,6 +1693,7 @@ class AsyncHttpControlTransport:
         if method == "file.read.stream":
             chunk_size = max(4096, min(1024 * 1024, int(p.get("chunkSize") or 256 * 1024)))
             headers = await self._auth_headers()
+            total = 0
             try:
                 async with self._client.stream(
                     "GET",
@@ -1700,11 +1707,13 @@ class AsyncHttpControlTransport:
                         raise _http_error(resp, body_text=body)
                     async for chunk in resp.aiter_bytes(chunk_size):
                         if chunk:
-                            yield ("data", base64.b64encode(chunk).decode("ascii"))
+                            total += len(chunk)
+                            yield ("chunk", ("data", base64.b64encode(chunk).decode("ascii")))
             except httpx.TimeoutException as exc:
                 raise SbxTimeoutError(f"GET /v1/files timed out: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise SbxBridgeError(f"could not reach control plane at {self._url}: {exc}") from exc
+            yield ("result", {"path": str(p["path"]), "size": total})
             return
 
         if method == "sandbox.exec":
@@ -1715,6 +1724,9 @@ class AsyncHttpControlTransport:
             if stdin is not None:
                 payload["stdin"] = stdin
             headers = await self._auth_headers()
+            out_parts: list[str] = []
+            err_parts: list[str] = []
+            exit_code: Optional[int] = None
             try:
                 async with self._client.stream(
                     "POST",
@@ -1731,15 +1743,22 @@ class AsyncHttpControlTransport:
                         if not ev:
                             continue
                         if "out" in ev:
-                            yield ("stdout", str(ev["out"]))
+                            chunk = str(ev["out"])
+                            out_parts.append(chunk)
+                            yield ("chunk", ("stdout", chunk))
                         if "err" in ev:
-                            yield ("stderr", str(ev["err"]))
+                            chunk = str(ev["err"])
+                            err_parts.append(chunk)
+                            yield ("chunk", ("stderr", chunk))
                         if "error" in ev:
                             raise _classify_message_error(str(ev["error"]))
+                        if "exit" in ev:
+                            exit_code = int(ev["exit"])
             except httpx.TimeoutException as exc:
                 raise SbxTimeoutError(f"POST /v1/run timed out: {exc}") from exc
             except httpx.HTTPError as exc:
                 raise SbxBridgeError(f"could not reach control plane at {self._url}: {exc}") from exc
+            yield ("result", {"code": 0 if exit_code is None else exit_code, "stdout": "".join(out_parts), "stderr": "".join(err_parts)})
             return
 
         raise SbxUnsupportedError(f"streaming RPC method not supported over HTTP: {method}")
