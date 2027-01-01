@@ -8,6 +8,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks"
 import { Buffer } from "node:buffer"
+import { randomBytes } from "node:crypto"
 import { format } from "node:util"
 import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect"
 import pkg from "../package.json" with { type: "json" }
@@ -15,10 +16,10 @@ import { loadRoot, onProvider, providersOf, type ProfileConfig, type Root } from
 import { runRemote } from "./control/client.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
 import { validateExecEnv, validateExecUser } from "./core/exec.ts"
-import { sq } from "./core/host.ts"
+import { parseDurationSeconds, sq } from "./core/host.ts"
 import { ownCommit } from "./core/pin.ts"
 import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
-import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
+import { fail, SandboxProvider, SbxError, type FileWriteStream } from "./core/provider.ts"
 import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
 import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
 import { releaseHeld } from "./core/shared.ts"
@@ -272,7 +273,7 @@ export const runBridge = async (): Promise<number> => {
       id,
       error: { code, message, ...(kind ? { data: { kind } } : {}) },
     })
-  const sendStream = (id: RpcId, stream: "stdout" | "stderr", data: string) =>
+  const sendStream = (id: RpcId, stream: "stdout" | "stderr" | "data", data: string) =>
     sendFrame({ jsonrpc: "2.0", method: "stream", params: { id, stream, data } })
 
   const store = new Store()
@@ -280,6 +281,16 @@ export const runBridge = async (): Promise<number> => {
   const runtimes = new Map<string, ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
   const activeFibers = new Map<string, Fiber.Fiber<unknown, SbxError>>()
   const activeAborts = new Map<string, AbortController>()
+  const openFileWrites = new Map<string, { readonly path: string; readonly stream: FileWriteStream; nextSeq: number; received: number; chain: Promise<void>; timer: ReturnType<typeof setTimeout> }>()
+  const ephemeralOwned = new Set<string>()
+  const FILE_WRITE_IDLE_MS = 5 * 60_000
+  const armWriteTimer = (handleId: string, entry: { readonly stream: FileWriteStream; timer: ReturnType<typeof setTimeout> }) => {
+    clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => {
+      if (openFileWrites.delete(handleId)) void entry.stream.abort().catch(() => {})
+    }, FILE_WRITE_IDLE_MS)
+    entry.timer.unref?.()
+  }
   const inFlight = new Set<Promise<void>>()
   let shuttingDown = false
   let doneResolve!: (code: number) => void
@@ -547,7 +558,12 @@ export const runBridge = async (): Promise<number> => {
     const params = asObject(rawParams)
     switch (method) {
       case "ping": {
-        return { protocolVersion: PROTOCOL_VERSION, version: pkg.version, pid: process.pid }
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          version: pkg.version,
+          pid: process.pid,
+          capabilities: ["file.stream", "exec.env", "exec.user", "exec.stdinBase64", "sandbox.ephemeral"],
+        }
       }
       case "version": {
         return {
@@ -629,11 +645,13 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const profileFilter = optString(params, "profile")
         const local = optBool(params, "local") ?? false
+        const includeEphemeral = optBool(params, "includeEphemeral") ?? false
         const wantedTags = parseTagFilter(params.tag ?? params.tags)
         if (!local) await syncProfiles(root, profileFilter)
         const sandboxes = store
           .all()
           .filter((s) => !profileFilter || s.profile === profileFilter)
+          .filter((s) => includeEphemeral || s.plugins.core?.ephemeral !== true)
           .filter((s) => {
             if (!wantedTags.length) return true
             const tags = tagsOf(s.plugins.core?.tags)
@@ -704,6 +722,21 @@ export const runBridge = async (): Promise<number> => {
         const open = optBool(params, "open") ?? false
         const cpu = optCpuParam(params)
         const memoryMiB = optMemoryParam(params)
+        const ephemeral = optBool(params, "ephemeral")
+        const noSnapshot = optBool(params, "noSnapshot")
+        const rawTtl = params.ttlSeconds ?? params.ttl
+        let ttlSeconds: number | undefined
+        if (rawTtl !== undefined && rawTtl !== null) {
+          if (typeof rawTtl !== "number" && typeof rawTtl !== "string") {
+            throw rpcError(-32602, "invalid_params", "ttl must be a duration string (e.g. 30m) or positive number of seconds")
+          }
+          try {
+            ttlSeconds = parseDurationSeconds(rawTtl)
+          } catch (cause) {
+            throw rpcError(-32602, "invalid_params", text(cause))
+          }
+        }
+        const reapOnExit = optBool(params, "reapOnExit") ?? (ephemeral === true)
         let tags: Record<string, string> | undefined
         if (params.tags !== undefined && params.tags !== null) {
           if (typeof params.tags !== "object" || Array.isArray(params.tags)) {
@@ -731,6 +764,9 @@ export const runBridge = async (): Promise<number> => {
                 ...(reserveKey !== undefined ? { reserveKey } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+                ...(ephemeral !== undefined ? { ephemeral } : {}),
+                ...(noSnapshot !== undefined ? { noSnapshot } : {}),
+                ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
                 ...(tags && Object.keys(tags).length ? { tags } : {}),
                 ...(waitSetup ? { waitSetup: true } : {}),
                 pair,
@@ -747,6 +783,7 @@ export const runBridge = async (): Promise<number> => {
           initialProvider,
           id,
         )
+        if (reapOnExit) ephemeralOwned.add(name)
         const adoptedProvider = madeOn(root, name)
         const effectiveInitial = initialProvider ?? root.profile(profileName).provider.name
         if (needAdoptedUrls && adoptedProvider && adoptedProvider !== effectiveInitial) {
@@ -780,6 +817,7 @@ export const runBridge = async (): Promise<number> => {
           if (!store.get(name)) await syncProfiles(root, requestedProfile)
           const profileName = pickProfile(root, requestedProfile, name)
           await withEngine(root, profileName, (e) => e.rm(name, { force, keepSnapshot }), madeOn(root, name), id)
+          ephemeralOwned.delete(name)
         }
         return { removed: names }
       }
@@ -1158,6 +1196,139 @@ export const runBridge = async (): Promise<number> => {
         const removed = out.stdout.trim().split("\n").pop() === "1"
         return { path, removed }
       }
+      case "file.write.open": {
+        const root = await getRoot()
+        const name = needString(params, "name")
+        const path = needString(params, "path")
+        const user = optExecUser(params)
+        const mode = optString(params, "mode")
+        if (mode !== undefined && !/^[0-7]{3,4}$/.test(mode)) {
+          throw rpcError(-32602, "invalid_params", `mode must be octal like "644" or "0755", not ${JSON.stringify(mode)}`)
+        }
+        const mkdir = optBool(params, "mkdir") ?? true
+        const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 600
+        const profileName = pickProfile(root, optString(params, "profile"), name)
+        const stream = await withEngine(
+          root,
+          profileName,
+          (e) => e.openFileWrite(name, path, { mkdir, timeoutSeconds, ...(mode ? { mode } : {}), ...(user ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
+        const handleId = randomBytes(12).toString("hex")
+        const entry = {
+          path,
+          stream,
+          nextSeq: 0,
+          received: 0,
+          chain: Promise.resolve(),
+          timer: setTimeout(() => {
+            if (openFileWrites.delete(handleId)) void stream.abort().catch(() => {})
+          }, FILE_WRITE_IDLE_MS),
+        }
+        entry.timer.unref?.()
+        openFileWrites.set(handleId, entry)
+        return { handleId }
+      }
+      case "file.write.chunk": {
+        const handleId = needString(params, "handleId")
+        const entry = openFileWrites.get(handleId)
+        if (!entry) throw rpcError(-32001, "not_found", `no open file write handle: ${handleId}`)
+        const seq = params.seq
+        if (typeof seq !== "number" || !Number.isInteger(seq) || seq !== entry.nextSeq) {
+          throw rpcError(-32602, "invalid_params", `expected chunk seq ${entry.nextSeq}, got ${JSON.stringify(seq)}`)
+        }
+        const rawB64 = params.dataBase64
+        if (typeof rawB64 !== "string") throw rpcError(-32602, "invalid_params", "dataBase64 must be a string")
+        const chunk = new Uint8Array(Buffer.from(rawB64, "base64"))
+        entry.nextSeq++
+        entry.received += chunk.byteLength
+        const received = entry.received
+        armWriteTimer(handleId, entry)
+        const writeTask = entry.chain.then(() => entry.stream.write(chunk))
+        entry.chain = writeTask.catch(() => {})
+        await writeTask
+        return { ok: true, received }
+      }
+      case "file.write.close": {
+        const handleId = needString(params, "handleId")
+        const entry = openFileWrites.get(handleId)
+        if (!entry) throw rpcError(-32001, "not_found", `no open file write handle: ${handleId}`)
+        openFileWrites.delete(handleId)
+        clearTimeout(entry.timer)
+        const abort = optBool(params, "abort") ?? false
+        if (abort) {
+          await entry.chain.catch(() => {})
+          await entry.stream.abort().catch(() => {})
+          return { path: entry.path, size: 0, aborted: true }
+        }
+        await entry.chain
+        const res = await entry.stream.close()
+        return { path: entry.path, size: res.size, aborted: false }
+      }
+      case "file.read.stream": {
+        const root = await getRoot()
+        const name = needString(params, "name")
+        const path = needString(params, "path")
+        const user = optExecUser(params)
+        const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 600
+        const chunkSize = Math.max(4096, Math.min(1024 * 1024, Math.floor(optNumber(params, "chunkSize") ?? 256 * 1024)))
+        const profileName = pickProfile(root, optString(params, "profile"), name)
+        const ac = new AbortController()
+        const key = idKey(id)
+        activeAborts.set(key, ac)
+        try {
+          const readable = await withEngine(
+            root,
+            profileName,
+            (e) => e.readFileStream(name, path, { timeoutSeconds, ...(user ? { user } : {}) }),
+            madeOn(root, name),
+            id,
+          )
+          const reader = readable.getReader()
+          let total = 0
+          let pending = new Uint8Array(0)
+          try {
+            for (;;) {
+              if (ac.signal.aborted) {
+                await reader.cancel().catch(() => {})
+                throw rpcError(-32000, "cancelled", "request cancelled")
+              }
+              const { value, done } = await reader.read()
+              if (value && value.byteLength > 0) {
+                const merged = new Uint8Array(pending.byteLength + value.byteLength)
+                merged.set(pending, 0)
+                merged.set(value, pending.byteLength)
+                let off = 0
+                while (merged.byteLength - off >= chunkSize) {
+                  const slice = merged.subarray(off, off + chunkSize)
+                  await sendStream(id, "data", Buffer.from(slice).toString("base64"))
+                  total += slice.byteLength
+                  off += chunkSize
+                }
+                pending = merged.subarray(off)
+              }
+              if (done) {
+                if (pending.byteLength > 0) {
+                  await sendStream(id, "data", Buffer.from(pending).toString("base64"))
+                  total += pending.byteLength
+                }
+                break
+              }
+            }
+          } finally {
+            reader.releaseLock()
+          }
+          return { path, size: total }
+        } catch (cause) {
+          const msg = text(cause)
+          if (msg.includes("no such file")) throw rpcError(-32001, "not_found", msg)
+          if (msg.includes("is a directory")) throw rpcError(-32602, "invalid_params", msg)
+          throw cause
+        } finally {
+          activeAborts.delete(key)
+        }
+      }
       case "command.run": {
         const root = await getRoot()
         const commandStr = needString(params, "command")
@@ -1277,6 +1448,27 @@ export const runBridge = async (): Promise<number> => {
       ac.abort()
     }
     await Promise.allSettled([...inFlight])
+    // Abort any dangling streaming file uploads.
+    const writes = [...openFileWrites.values()]
+    openFileWrites.clear()
+    await Promise.allSettled(
+      writes.map((entry) => {
+        clearTimeout(entry.timer)
+        return entry.stream.abort()
+      }),
+    )
+    // Best-effort reap of ephemeral sandboxes owned by this bridge session (handles client crash/EOF).
+    if (ephemeralOwned.size > 0 && cachedRoot) {
+      const toReap = [...ephemeralOwned]
+      ephemeralOwned.clear()
+      await Promise.allSettled(
+        toReap.map(async (sbName) => {
+          const rec = store.get(sbName)
+          if (!rec) return
+          await withEngine(cachedRoot!, rec.profile, (e) => e.rm(sbName, { force: true }), madeOn(cachedRoot!, sbName)).catch(() => undefined)
+        }),
+      )
+    }
     await disposeRuntimes()
     await releaseHeld().catch(() => undefined)
     await writeChain.catch(() => undefined)

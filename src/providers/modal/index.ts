@@ -13,7 +13,7 @@ import { Effect, Layer } from "effect"
 import type { App, Image, ModalClient, OutboundRoute, Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
 import { stdinToBytes, validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
-import { STATE_DIR } from "../../core/host.ts"
+import { sq, STATE_DIR } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
@@ -395,6 +395,77 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         id: sb.sandboxId,
         exec: (command, opts) =>
           attempt("exec", () => execIn(sb, command, opts)),
+        openFileWrite: (filePath, opts) =>
+          attempt("openFileWrite", async () => {
+            const user = validateExecUser(opts?.user)
+            if (opts?.mode !== undefined && !/^[0-7]{3,4}$/.test(opts.mode)) {
+              throw new Error(`invalid file mode ${JSON.stringify(opts.mode)}`)
+            }
+            const mkdir = opts?.mkdir ?? true
+            const tmp = `${filePath}.sbx-tmp-${randomBytes(6).toString("hex")}`
+            const dirStep = mkdir ? `mkdir -p "$(dirname "$p")" && ` : ""
+            const chmodStep = opts?.mode ? ` && chmod ${opts.mode} "$t"` : ""
+            const script = `p=${sq(filePath)}; t=${sq(tmp)}; ${dirStep}cat > "$t"${chmodStep}`
+            const argv = user ? wrapExecArgv(["bash", "-c", script], { user }) : ["bash", "-c", script]
+            const p = await sb.exec(argv, { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 600) * 1000 })
+            let size = 0
+            let closed = false
+            return {
+              write: async (chunk: Uint8Array) => {
+                if (closed) throw new Error("file write stream is closed")
+                size += chunk.byteLength
+                await p.stdin.writeBytes(chunk)
+              },
+              close: async () => {
+                if (closed) return { size }
+                closed = true
+                await p.stdin.close()
+                const [err, code] = await Promise.all([p.stderr.readBytes().catch(() => new Uint8Array()), p.wait()])
+                if (code !== 0) {
+                  await execIn(sb, `rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) }).catch(() => {})
+                  throw new Error(`writing ${filePath}: ${decoder.decode(err).trim() || `exit ${code}`}`)
+                }
+                const mv = await execIn(sb, `mv -f ${sq(tmp)} ${sq(filePath)}`, { ...(user ? { user } : {}) })
+                if (mv.code !== 0) {
+                  await execIn(sb, `rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) }).catch(() => {})
+                  throw new Error(`committing ${filePath}: ${(mv.stderr || mv.stdout).trim() || `exit ${mv.code}`}`)
+                }
+                return { size }
+              },
+              abort: async () => {
+                if (closed) return
+                closed = true
+                try { await p.stdin.close() } catch {}
+                await p.wait().catch(() => {})
+                await execIn(sb, `rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) }).catch(() => {})
+              },
+            }
+          }),
+        readFileStream: (filePath, opts) =>
+          attempt("readFileStream", async () => {
+            const user = validateExecUser(opts?.user)
+            const script = `p=${sq(filePath)}; if [ -d "$p" ]; then exit 67; fi; if [ ! -e "$p" ]; then exit 66; fi; cat "$p"`
+            const argv = user ? wrapExecArgv(["bash", "-c", script], { user }) : ["bash", "-c", script]
+            const p = await sb.exec(argv, { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 600) * 1000 })
+            const reader = (p.stdout as unknown as ReadableStream<Uint8Array>).getReader()
+            return new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                const { value, done } = await reader.read()
+                if (value && value.byteLength > 0) controller.enqueue(value instanceof Uint8Array ? value : new Uint8Array(value))
+                if (done) {
+                  reader.releaseLock()
+                  const [err, code] = await Promise.all([p.stderr.readBytes().catch(() => new Uint8Array()), p.wait()])
+                  if (code === 66) controller.error(new SbxError({ message: `no such file: ${filePath}` }))
+                  else if (code === 67) controller.error(new SbxError({ message: `path is a directory: ${filePath}` }))
+                  else if (code !== 0) controller.error(new SbxError({ message: `reading ${filePath}: ${decoder.decode(err).trim() || `exit ${code}`}` }))
+                  else controller.close()
+                }
+              },
+              cancel() {
+                void reader.cancel().catch(() => {})
+              },
+            })
+          }),
         alive: attempt("poll", async () => (await sb.poll()) === null),
         streamBoot: (payload, onLine, opts) =>
           attempt("boot stream", async () => {
@@ -633,7 +704,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
                 // Snapshot the filesystem whenever the instance exits, which is what lets a
                 // sandbox put itself to sleep (see `exitSnapshot`).
-                experimentalOptions: { enable_exit_snapshot: true, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
+                experimentalOptions: { enable_exit_snapshot: !request.noSnapshot, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
               }
               const createSandbox = async (img: Image) =>
                 withApp(async (resolved) => (await client()).sandboxes.create(resolved, img, createOptions))

@@ -5,13 +5,15 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import io
 import re
 import secrets
 import shlex
+import tempfile
 import threading
 import weakref
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar, overload
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, overload
 
 from ._mounts import (
     MountSpec,
@@ -49,6 +51,9 @@ if TYPE_CHECKING:
     from ._async_client import AsyncReservation, AsyncSandbox
 
 T = TypeVar("T")
+
+STREAM_THRESHOLD_BYTES = 1024 * 1024
+STREAM_CHUNK_BYTES = 256 * 1024
 
 
 def _auto_name(prefix: str) -> str:
@@ -266,6 +271,9 @@ class SandboxInstance:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         pair: bool = False,
@@ -291,6 +299,12 @@ class SandboxInstance:
         if reserve_key is not None:
             params["reserveKey"] = reserve_key
         _apply_resource_params(params, cpu=cpu, memory=memory)
+        if ephemeral is not None:
+            params["ephemeral"] = ephemeral
+        if no_snapshot is not None:
+            params["noSnapshot"] = no_snapshot
+        if ttl is not None:
+            params["ttl"] = ttl
         if tags:
             params["tags"] = dict(tags)
         data = self._client._call("sandbox.up", params)
@@ -554,6 +568,34 @@ class SandboxInstance:
             command=getattr(fn, "__name__", "<callable>"),
         )
 
+    def iter_bytes(
+        self,
+        path: str,
+        *,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+        chunk_size: int = STREAM_CHUNK_BYTES,
+    ) -> Iterator[bytes]:
+        params: dict[str, Any] = {
+            "name": self.name,
+            "path": path,
+            "chunkSize": int(chunk_size),
+            **self._pargs(),
+        }
+        if user is not None:
+            params["user"] = user
+        if timeout is not None:
+            params["timeoutSeconds"] = float(timeout)
+        for kind, payload in self._client._ensure_transport().stream(
+            "file.read.stream",
+            params,
+            timeout=_rpc_timeout(timeout),
+        ):
+            if kind == "chunk":
+                stream_name, b64_chunk = payload
+                if stream_name == "data" and b64_chunk:
+                    yield base64.b64decode(b64_chunk)
+
     def read_bytes(
         self,
         path: str,
@@ -561,6 +603,8 @@ class SandboxInstance:
         user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> bytes:
+        if self._client._supports_capability("file.stream"):
+            return b"".join(self.iter_bytes(path, user=user, timeout=timeout))
         params: dict[str, Any] = {"name": self.name, "path": path, **self._pargs()}
         if user is not None:
             params["user"] = user
@@ -580,6 +624,72 @@ class SandboxInstance:
     ) -> str:
         return self.read_bytes(path, user=user, timeout=timeout).decode(encoding, errors=errors)
 
+    def upload_stream(
+        self,
+        source: BinaryIO | Iterable[bytes | bytearray | memoryview],
+        remote_path: str,
+        *,
+        mode: Optional[str] = None,
+        mkdir: bool = True,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+        chunk_size: int = STREAM_CHUNK_BYTES,
+    ) -> int:
+        open_params: dict[str, Any] = {
+            "name": self.name,
+            "path": remote_path,
+            "mkdir": mkdir,
+            **self._pargs(),
+        }
+        if mode is not None:
+            open_params["mode"] = mode
+        if user is not None:
+            open_params["user"] = user
+        if timeout is not None:
+            open_params["timeoutSeconds"] = float(timeout)
+        handle_id = str(self._client._call("file.write.open", open_params, timeout=_rpc_timeout(timeout))["handleId"])
+        seq = 0
+        total = 0
+        try:
+            read_fn = getattr(source, "read", None)
+            if callable(read_fn):
+                while True:
+                    chunk = read_fn(chunk_size)
+                    if not chunk:
+                        break
+                    raw_chunk = bytes(chunk)
+                    self._client._call(
+                        "file.write.chunk",
+                        {"handleId": handle_id, "seq": seq, "dataBase64": base64.b64encode(raw_chunk).decode("ascii")},
+                        timeout=_rpc_timeout(timeout),
+                    )
+                    seq += 1
+                    total += len(raw_chunk)
+            else:
+                for chunk in source:
+                    raw_chunk = bytes(chunk)
+                    if not raw_chunk:
+                        continue
+                    self._client._call(
+                        "file.write.chunk",
+                        {"handleId": handle_id, "seq": seq, "dataBase64": base64.b64encode(raw_chunk).decode("ascii")},
+                        timeout=_rpc_timeout(timeout),
+                    )
+                    seq += 1
+                    total += len(raw_chunk)
+            res = self._client._call(
+                "file.write.close",
+                {"handleId": handle_id, "abort": False},
+                timeout=_rpc_timeout(timeout),
+            )
+            return int(res.get("size", total))
+        except BaseException:
+            try:
+                self._client._call("file.write.close", {"handleId": handle_id, "abort": True}, timeout=15.0)
+            except Exception:
+                pass
+            raise
+
     def write_bytes(
         self,
         path: str,
@@ -591,6 +701,8 @@ class SandboxInstance:
         timeout: Optional[float] = None,
     ) -> int:
         raw = bytes(data)
+        if len(raw) >= STREAM_THRESHOLD_BYTES and self._client._supports_capability("file.stream"):
+            return self.upload_stream(io.BytesIO(raw), path, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
         params: dict[str, Any] = {
             "name": self.name,
             "path": path,
@@ -635,6 +747,9 @@ class SandboxInstance:
         p = Path(local_path).expanduser()
         if p.is_dir():
             return self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, user=user, clean=clean, timeout=timeout)
+        if self._client._supports_capability("file.stream"):
+            with p.open("rb") as f:
+                return self.upload_stream(f, remote_path, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
         return self.write_bytes(remote_path, p.read_bytes(), mode=mode, mkdir=mkdir, user=user, timeout=timeout)
 
     def upload_dir(
@@ -649,10 +764,23 @@ class SandboxInstance:
         timeout: Optional[float] = None,
     ) -> int:
         archive, file_count = pack_directory_tar_gz(Path(local_dir), exclude=exclude)
-        encoded = base64.b64encode(archive).decode("ascii")
         q_remote = shlex.quote(remote_dir)
         clean_step = 'rm -rf "$p" && ' if clean else ""
         mkdir_step = 'mkdir -p "$p" && ' if (mkdir or clean) else ""
+        if len(archive) >= STREAM_THRESHOLD_BYTES and self._client._supports_capability("file.stream"):
+            tmp_tar = f"/tmp/sbx-upload-{secrets.token_hex(8)}.tar.gz"
+            self.upload_stream(io.BytesIO(archive), tmp_tar, user=user, timeout=timeout)
+            try:
+                cmd = f"p={q_remote}\nt={shlex.quote(tmp_tar)}\n{clean_step}{mkdir_step}tar -xzf \"$t\" -C \"$p\" && rm -f \"$t\""
+                self.run(cmd, user=user, timeout=timeout, check=True)
+            except BaseException:
+                try:
+                    self.rm_file(tmp_tar, user=user)
+                except Exception:
+                    pass
+                raise
+            return file_count
+        encoded = base64.b64encode(archive).decode("ascii")
         cmd = f"p={q_remote}\n{clean_step}{mkdir_step}base64 -d | tar -xzf - -C \"$p\""
         self.run(cmd, stdin=encoded, user=user, timeout=timeout, check=True)
         return file_count
@@ -665,11 +793,32 @@ class SandboxInstance:
         user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> int:
-        data = self.read_bytes(remote_path, user=user, timeout=timeout)
+        import tempfile
+
         dest = Path(local_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        return len(data)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.name}.sbx-tmp-", delete=False) as f:
+                tmp_path = Path(f.name)
+                if self._client._supports_capability("file.stream"):
+                    total = 0
+                    for chunk in self.iter_bytes(remote_path, user=user, timeout=timeout):
+                        f.write(chunk)
+                        total += len(chunk)
+                else:
+                    data = self.read_bytes(remote_path, user=user, timeout=timeout)
+                    f.write(data)
+                    total = len(data)
+            tmp_path.replace(dest)
+            return total
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     def download_dir(
         self,
@@ -822,6 +971,8 @@ class SandboxInstance:
                 wake=self.info.wake,
                 tags=tags_dict,
                 resources=self.info.resources,
+                ephemeral=self.info.ephemeral,
+                expires_at=self.info.expires_at,
             )
         return tags_dict
 
@@ -978,6 +1129,7 @@ class Sandbox:
 
         self._lock = threading.RLock()
         self._transport: Optional[SyncBridgeTransport] = None
+        self._capabilities: Optional[frozenset[str]] = None
         self._async_delegate: Optional[AsyncSandbox] = None
         self._functions: list[RemoteFunction[Any]] = []
         self._owned_pools: list[SandboxPool] = []
@@ -1102,6 +1254,19 @@ class Sandbox:
 
     def _call(self, method: str, params: Optional[Mapping[str, Any]] = None, *, timeout: Optional[float] = None) -> Any:
         return self._ensure_transport().call(method, params, timeout=timeout)
+
+    def _supports_capability(self, cap: str) -> bool:
+        with self._lock:
+            if self._capabilities is not None:
+                return cap in self._capabilities
+        try:
+            info = self.ping()
+            caps = frozenset(str(x) for x in (info.get("capabilities") or ()))
+        except Exception:
+            return False
+        with self._lock:
+            self._capabilities = caps
+        return cap in caps
 
     def _resolve_reserve_key(self, reserve_key: Optional[str]) -> Optional[str]:
         if reserve_key is not None:
@@ -1377,8 +1542,11 @@ class Sandbox:
         profile: Optional[str] = None,
         tags: Optional[Mapping[str, Optional[str]] | Sequence[str]] = None,
         local: bool = False,
+        include_ephemeral: bool = False,
     ) -> tuple[SandboxInfo, ...]:
         params: dict[str, Any] = {"local": local}
+        if include_ephemeral:
+            params["includeEphemeral"] = True
         p = self._profile(profile)
         if p is not None:
             params["profile"] = p
@@ -1411,6 +1579,9 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         pair: bool = False,
@@ -1447,6 +1618,12 @@ class Sandbox:
         if eff_reserve_key is not None:
             params["reserveKey"] = eff_reserve_key
         _apply_resource_params(params, cpu=eff_cpu, memory=eff_memory)
+        if ephemeral is not None:
+            params["ephemeral"] = ephemeral
+        if no_snapshot is not None:
+            params["noSnapshot"] = no_snapshot
+        if ttl is not None:
+            params["ttl"] = ttl
         if merged_tags:
             params["tags"] = merged_tags
         data = self._call("sandbox.up", params)
@@ -1467,6 +1644,9 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1485,6 +1665,9 @@ class Sandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            ephemeral=ephemeral,
+            no_snapshot=no_snapshot,
+            ttl=ttl,
             tags=tags,
             wait_setup=wait_setup,
             pair=pair,
@@ -1508,6 +1691,9 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1525,6 +1711,9 @@ class Sandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            ephemeral=ephemeral,
+            no_snapshot=no_snapshot,
+            ttl=ttl,
             tags=tags,
             mounts=mounts,
             wait_setup=wait_setup,
@@ -1649,6 +1838,9 @@ class Sandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1657,6 +1849,7 @@ class Sandbox:
         if on_exit not in ("rm", "sleep", "keep"):
             raise ValueError(f"on_exit must be 'rm', 'sleep', or 'keep', got {on_exit!r}")
         merged_mounts = merge_mounts(self.mounts, mounts)
+        eff_ephemeral = (on_exit == "rm") if ephemeral is None else ephemeral
         box = self._up_raw(
             name or _auto_name(prefix),
             profile=profile,
@@ -1668,6 +1861,9 @@ class Sandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            ephemeral=eff_ephemeral,
+            no_snapshot=no_snapshot,
+            ttl=ttl,
             tags=tags,
             wait_setup=wait_setup,
             pair=False,

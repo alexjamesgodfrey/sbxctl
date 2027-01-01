@@ -9,7 +9,7 @@ import { awsStateDir } from "../../core/aws-sigv4.ts"
 import { validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
 import { STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, ImageSpec } from "../../core/plugin.ts"
-import { NameInUse, validateReserveKey, type CreateRequest, type ExitSnapshot, type PrepareRequest } from "../../core/provider.ts"
+import { NameInUse, validateReserveKey, type CreateRequest, type ExitSnapshot, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type PrepareRequest } from "../../core/provider.ts"
 import { served, servedAdmin } from "../../core/served.ts"
 import { me } from "../../core/shared.ts"
 import { AgentUnavailableError, derivePodAgentToken, type AgentTarget } from "./agent-client.ts"
@@ -1681,7 +1681,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         cleanupRunningRef = metaToRunning(baseMeta)
 
         const snapToken = randomBytes(32).toString("hex")
-        const exitId = `${prepared.podName}-${boot}-exit`
+        const exitId = request.noSnapshot ? "" : `${prepared.podName}-${boot}-exit`
         const [stagedDirectRestoreJson, registeredProxies, bundleRes] = await Promise.all([
           directRestoreP,
           registerPodSessions({
@@ -1917,6 +1917,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const coldPod = coldAgentPodSpec({
         podName: pod, boot, image, arch, cpu: request.cpu, memoryMiB: request.memoryMiB, lifetimeSeconds: request.timeoutSeconds, diskMode,
         ...(legacyDisk ? { legacyDisk } : {}), ...(reserveKey ? { reserveKey } : {}), ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
+        ...(request.ephemeral ? { ephemeral: true, expires: new Date(Date.now() + request.timeoutSeconds * 1000).toISOString() } : {}),
         agentNonce, podTokenHash, snapshotSvcIp: sharedProxyInfo.snapshotSvcIp, hasCustomSidecars, ...(allowOnly ? { egressOnly: true } : {}), ...(claimedHoldNode ? { claimedHoldNode } : {}), ...(localityAffinity ? { localityAffinity } : {}),
       })
 
@@ -1951,7 +1952,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       cleanupRunningRef = metaToRunning(baseMeta, { companions: companionPodNames, ...(legacyDisk ? { legacyDisk } : {}) })
 
       const snapToken = randomBytes(32).toString("hex")
-      const exitId = `${pod}-${boot}-exit`
+      const exitId = request.noSnapshot ? "" : `${pod}-${boot}-exit`
       const [coldDirectRestoreJson, registeredProxies, bundleRes] = await Promise.all([
         buildDirectRestoreForNode(scheduledNode),
         registerPodSessions({ podName: pod, podUid, podIp, nodeName: scheduledNode, snapToken, exitId, registerSnapshot: true, registerNode: useSharedNode }),
@@ -2317,8 +2318,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
   }
 
+  const openFileWrite = async (running: Running, filePath: string, opts?: FileWriteOptions): Promise<FileWriteStream | null> =>
+    sharedProxies.tryAgentOpenFileWrite(running.pod, filePath, opts, running)
+
+  const readFileStream = async (running: Running, filePath: string, opts?: FileReadStreamOptions): Promise<ReadableStream<Uint8Array> | null> =>
+    sharedProxies.tryAgentReadFileStream(running.pod, filePath, opts, running)
+
   return {
-    prepare, create, find, alive,
+    prepare, create, find, alive, openFileWrite, readFileStream,
     snapshot: (r: Running) => runSnapshotCommand(r, false),
     stopAndSnapshot: (r: Running) => runSnapshotCommand(r, true),
     stop, removeDisk, exitSnapshot, discardExitSnapshot, deleteSnapshot, validateRestoreSnapshot, rollbackInPlace,

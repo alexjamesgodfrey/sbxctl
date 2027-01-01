@@ -408,6 +408,9 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       clone: "how repos are cloned (`full`, `thin`, or `blobless`): `thin` clones only the current state of the target branch (`--depth=1 --single-branch --no-tags`) without background unshallowing, fetching history/tags/branches lazily on demand",
       snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
       reserveKey: "target a keyed nitro reservation (only claim standby pods matching this key)",
+      ephemeral: "skip exit snapshots, hide from default `ls`, and auto-reap on exit",
+      noSnapshot: "disable exit snapshotting (refuses `sleep`)",
+      ttl: "maximum lifetime before auto-reaping (e.g. `30m`, `2h`, `90s`)",
       provider: P.provider,
       tag: "tags to set on it, each KEY=VALUE, as `tag` sets them (new or not)",
       waitSetup: P.waitSetup,
@@ -538,6 +541,8 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     params: {
       tag: "only those that have each of these tags: KEY (any value), or KEY=VALUE",
       local: "do not ask the providers first: what this machine last saw",
+      ephemeral: "show only ephemeral sandboxes (hidden by default)",
+      all: "show both regular and ephemeral sandboxes",
     },
     output: open(
       {

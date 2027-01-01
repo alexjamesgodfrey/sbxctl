@@ -534,6 +534,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     readonly sandboxLabel?: string | null
     readonly stagingFor?: string
     readonly expires?: string
+    readonly ephemeral?: boolean
   }): KubeObject => {
     const role = opts.role ?? "sandbox"
     const sandboxLabel = opts.sandboxLabel === null ? null : (opts.sandboxLabel ?? opts.podName)
@@ -569,6 +570,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
       ...(opts.stagingFor ? { [STAGING_FOR]: opts.stagingFor } : {}),
       ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}),
       ...(opts.egressOnly ? { "sbxctl.dev/egress": "only" } : {}),
+      ...(opts.ephemeral ? { "sbxctl.dev/ephemeral": "true" } : {}),
     }
     return {
       apiVersion: "v1",

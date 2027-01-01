@@ -22,7 +22,7 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SidecarSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, secretOwner, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { EDGE_BOOT_NOTE, sealEdgeSecrets, verifySandboxToken, type SecretWhose } from "../control/sandbox-token.ts"
 import { originOf } from "./repo.ts"
@@ -271,6 +271,12 @@ export interface UpOptions {
   readonly cpu?: number
   /** Override memory size in MiB for this sandbox (saved per-sandbox on create or wake when asleep). */
   readonly memoryMiB?: number
+  /** Ephemeral sandbox: no exit snapshot by default, hidden from default `ls`, auto-reaped on exit/TTL. */
+  readonly ephemeral?: boolean
+  /** Disable exit snapshotting for this sandbox (refuses `sleep`). */
+  readonly noSnapshot?: boolean
+  /** Maximum lifetime in seconds; auto-reaped once expired. */
+  readonly ttlSeconds?: number
   /** Pre-staged resources returned by `SandboxProviderShape.prepare` (used internally by `resize`). */
   readonly prepared?: PreparedInstance
   /** Non-persisted per-request context passed into plugin hooks for this boot only. */
@@ -990,6 +996,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_SYNC: notes(sandbox.name).get().sync === true ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
+          ...(sandbox.plugins.core?.no_snapshot === true ? { SBX_EPHEMERAL: "1" } : {}),
           ...(registry.editor ? { SBX_EDITOR_LABEL: registry.editor.label, SBX_EDITOR_COMMAND: registry.editor.command } : {}),
         }
         // What plugins registered for each other, for the steps that need it inside the sandbox.
@@ -1167,11 +1174,23 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return now ?? sandbox
         }
         if ("snapshot" in left) {
+          if (now.plugins.core?.ephemeral === true) {
+            yield* Effect.ignore(provider.deleteSnapshot(left.snapshot))
+            store.delete(sandbox.name)
+            clearBoot(sandbox.name)
+            say(`${sandbox.name} (ephemeral) stopped and was removed`)
+            return sandbox
+          }
           const older = keep(now, left.snapshot)
           stopped(sandbox.name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
           clearBoot(sandbox.name)
           yield* prune(sandbox.name, older)
           say(`${sandbox.name} went to sleep by itself (snapshot ${left.snapshot})`)
+        } else if (now.plugins.core?.ephemeral === true) {
+          store.delete(sandbox.name)
+          clearBoot(sandbox.name)
+          say(`${sandbox.name} (ephemeral) stopped and was removed`)
+          return sandbox
         } else {
           const why = left.none ? ` (${left.none})` : ""
           say(`${sandbox.name}: its instance stopped without leaving a snapshot${why}; ${now.snapshotId ? "the last one is what it wakes from" : "there is none to wake from"}`)
@@ -1336,6 +1355,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   if (options.memoryMiB !== undefined) {
                     yield* Effect.try({ try: () => parseMemoryMiB(options.memoryMiB!), catch: asSbx("memory") })
                   }
+                  if (options.ttlSeconds !== undefined && (!Number.isFinite(options.ttlSeconds) || options.ttlSeconds <= 0)) {
+                    return yield* fail(`--ttl must be a positive duration, not ${JSON.stringify(options.ttlSeconds)}`)
+                  }
                   if (options.reserveKey !== undefined) {
                     yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
                   }
@@ -1471,6 +1493,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.reserveKey !== undefined ? ["--reserve-key", options.reserveKey] : []),
             ...(options.cpu !== undefined ? ["--cpu", String(options.cpu)] : []),
             ...(options.memoryMiB !== undefined ? ["--memory", String(options.memoryMiB)] : []),
+            ...(options.ephemeral ? ["--ephemeral"] : []),
+            ...(options.noSnapshot ? ["--no-snapshot"] : []),
+            ...(options.ttlSeconds !== undefined ? ["--ttl", `${Math.ceil(options.ttlSeconds)}s`] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
             ...(options.waitSetup ? ["--wait-setup"] : []),
             ...(options.start === false ? ["--no-start"] : []),
@@ -1580,10 +1605,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               ? { ...(options.cpu !== undefined ? { cpu: options.cpu } : {}), ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}) }
               : null
           const initialRes = { cpu: initialOverride?.cpu ?? settings.cpu, memoryMiB: initialOverride?.memoryMiB ?? settings.memoryMiB }
+          const wantEphemeral = options.ephemeral === true
+          const wantNoSnapshot = options.noSnapshot ?? wantEphemeral
+          const expiresAt = options.ttlSeconds !== undefined ? Math.floor(Date.now() / 1000) + Math.ceil(options.ttlSeconds) : undefined
           notes(name).set({
             provider: provider.name,
             ...(initialOverride ? { size: toCoreSize(initialOverride) } : {}),
             resources: { cpu: initialRes.cpu, memory_mb: initialRes.memoryMiB },
+            ...(wantEphemeral ? { ephemeral: true } : {}),
+            ...(wantNoSnapshot ? { no_snapshot: true } : {}),
+            ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
             ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
             ...(options.clone ? { clone: options.clone } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
@@ -1726,7 +1757,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               spec,
               cpu: res.cpu,
               memoryMiB: res.memoryMiB,
-              timeoutSeconds: Math.round(settings.timeoutHours * 3600),
+              timeoutSeconds: (() => {
+                const baseSec = Math.round(settings.timeoutHours * 3600)
+                const exp = sandbox.plugins.core?.expires_at
+                if (typeof exp === "number" && exp > 0) {
+                  const remaining = Math.ceil(exp - Date.now() / 1000)
+                  if (remaining <= 0) {
+                    throw fail(`sandbox ${name} TTL has expired; remove it with \`sbx rm ${name}\``)
+                  }
+                  return Math.min(baseSec, remaining)
+                }
+                return options.ttlSeconds !== undefined ? Math.min(baseSec, Math.ceil(options.ttlSeconds)) : baseSec
+              })(),
+              ...(sandbox.plugins.core?.no_snapshot === true ? { noSnapshot: true } : {}),
+              ...(sandbox.plugins.core?.ephemeral === true ? { ephemeral: true } : {}),
               ...(settings.region ? { region: settings.region } : {}),
               ...(options.reserveKey ? { reserveKey: options.reserveKey } : {}),
               ...(options.prepared ? { prepared: options.prepared } : {}),
@@ -2068,6 +2112,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const sleeping = (name: string, reason: string) =>
       Effect.gen(function* () {
         const sandbox = yield* need(name)
+        if (sandbox.plugins.core?.no_snapshot === true) {
+          return yield* fail(`${name} was created with --no-snapshot / --ephemeral and cannot be slept; use \`sbx rm ${name}\` instead`)
+        }
         const instance = yield* running(sandbox)
         if (!instance) {
           if (sandbox.status === "awake") yield* settle(sandbox, 120)
@@ -3027,6 +3074,128 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
      * still being written stays awake until the next look.
      */
+    const openFileWrite = (name: string, filePath: string, options: FileWriteOptions = {}): Effect.Effect<FileWriteStream, SbxError> =>
+      Effect.gen(function* () {
+        const denied = sandboxCallerCanManage(name)
+        if (denied) return yield* fail(denied)
+        const user = yield* Effect.try({ try: () => validateExecUser(options.user), catch: asSbx("user") })
+        if (options.mode !== undefined && !/^[0-7]{3,4}$/.test(options.mode)) {
+          return yield* fail(`mode must be octal like "644" or "0755", not ${JSON.stringify(options.mode)}`)
+        }
+        const sandbox = yield* need(name)
+        const inst = yield* needAwake(sandbox)
+        if (inst.openFileWrite) {
+          const native = yield* inst.openFileWrite(filePath, { ...options, ...(user ? { user } : {}) }).pipe(
+            Effect.catch((err) => (err.message.includes("does not support streaming /v1/files") ? Effect.succeed(null) : Effect.fail(err))),
+          )
+          if (native) return native
+        }
+        // Bounded-memory fallback via chunked temp-file append + atomic rename.
+        const mkdir = options.mkdir ?? true
+        const tmp = `${filePath}.sbx-tmp-${randomBytes(6).toString("hex")}`
+        const timeoutSeconds = options.timeoutSeconds ?? 120
+        const initScript = `p=${sq(filePath)}; t=${sq(tmp)}; ${mkdir ? `mkdir -p "$(dirname "$p")" && ` : ""}: > "$t"`
+        const initRes = yield* inst.exec(initScript, { timeoutSeconds, ...(user ? { user } : {}) })
+        if (initRes.code !== 0) return yield* fail(`opening ${filePath} in ${name}: ${(initRes.stderr || initRes.stdout).trim() || `exit ${initRes.code}`}`)
+        let size = 0
+        let closed = false
+        return {
+          write: async (chunk: Uint8Array) => {
+            if (closed) throw fail("file write stream is closed")
+            size += chunk.byteLength
+            const maxChunk = 192 * 1024
+            for (let off = 0; off < chunk.byteLength; off += maxChunk) {
+              const b64 = Buffer.from(chunk.subarray(off, Math.min(off + maxChunk, chunk.byteLength))).toString("base64")
+              const r = await Effect.runPromise(inst.exec(`base64 -d >> ${sq(tmp)}`, { stdin: b64, timeoutSeconds, ...(user ? { user } : {}) }))
+              if (r.code !== 0) throw fail(`writing ${filePath} in ${name}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`)
+            }
+          },
+          close: async () => {
+            if (closed) return { size }
+            closed = true
+            const chmodStep = options.mode ? `chmod ${options.mode} ${sq(tmp)} && ` : ""
+            const r = await Effect.runPromise(inst.exec(`${chmodStep}mv -f ${sq(tmp)} ${sq(filePath)}`, { timeoutSeconds, ...(user ? { user } : {}) }))
+            if (r.code !== 0) {
+              await Effect.runPromise(inst.exec(`rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) })).catch(() => {})
+              throw fail(`committing ${filePath} in ${name}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`)
+            }
+            return { size }
+          },
+          abort: async () => {
+            if (closed) return
+            closed = true
+            await Effect.runPromise(inst.exec(`rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) })).catch(() => {})
+          },
+        }
+      })
+
+    const readFileStream = (name: string, filePath: string, options: FileReadStreamOptions = {}): Effect.Effect<ReadableStream<Uint8Array>, SbxError> =>
+      Effect.gen(function* () {
+        const denied = sandboxCallerCanManage(name)
+        if (denied) return yield* fail(denied)
+        const user = yield* Effect.try({ try: () => validateExecUser(options.user), catch: asSbx("user") })
+        const sandbox = yield* need(name)
+        const inst = yield* needAwake(sandbox)
+        if (inst.readFileStream) {
+          const native = yield* inst.readFileStream(filePath, { ...options, ...(user ? { user } : {}) }).pipe(
+            Effect.catch((err) => (err.message.includes("does not support streaming /v1/files") ? Effect.succeed(null) : Effect.fail(err))),
+          )
+          if (native) return native
+        }
+        const timeoutSeconds = options.timeoutSeconds ?? 120
+        const statCmd = `p=${sq(filePath)}; if [ -d "$p" ]; then exit 67; fi; if [ ! -e "$p" ]; then exit 66; fi`
+        const statRes = yield* inst.exec(statCmd, { timeoutSeconds, ...(user ? { user } : {}) })
+        if (statRes.code === 66) return yield* fail(`no such file in ${name}: ${filePath}`)
+        if (statRes.code === 67) return yield* fail(`path in ${name} is a directory: ${filePath}`)
+        if (statRes.code !== 0) return yield* fail(`reading ${filePath} in ${name}: ${(statRes.stderr || statRes.stdout).trim() || `exit ${statRes.code}`}`)
+        const blockBytes = 256 * 1024
+        let offset = 0
+        let done = false
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (done) {
+              controller.close()
+              return
+            }
+            const cmd = `set -o pipefail; dd if=${sq(filePath)} iflag=skip_bytes,count_bytes,fullblock bs=${blockBytes} skip=${offset} count=${blockBytes} 2>/dev/null | base64 | tr -d '\\n'`
+            try {
+              const r = await Effect.runPromise(inst.exec(cmd, { timeoutSeconds, ...(user ? { user } : {}) }))
+              if (r.code !== 0) {
+                done = true
+                controller.error(fail(`reading ${filePath} in ${name}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`))
+                return
+              }
+              const b64 = r.stdout.replace(/\s+/g, "")
+              if (!b64) {
+                done = true
+                controller.close()
+                return
+              }
+              const buf = new Uint8Array(Buffer.from(b64, "base64"))
+              if (buf.byteLength === 0) {
+                done = true
+                controller.close()
+                return
+              }
+              offset += buf.byteLength
+              controller.enqueue(buf)
+              if (buf.byteLength < blockBytes) {
+                done = true
+                controller.close()
+              }
+            } catch (err) {
+              done = true
+              controller.error(err)
+            }
+          },
+        })
+      })
+
+    const isExpired = (sandbox: Sandbox, nowSec: number): boolean => {
+      const exp = sandbox.plugins.core?.expires_at
+      return typeof exp === "number" && Number.isFinite(exp) && exp > 0 && exp <= nowSec
+    }
+
     const check = Effect.gen(function* () {
       // Through a control plane, looking is the control plane's: this machine takes what it found.
       // One that can't be asked (nobody signed in here, say) fails the check: what this machine
@@ -3034,6 +3203,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       if (mirror) return yield* mirror.checked
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
+      const nowSec = Date.now() / 1000
+      const expired = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && isExpired(s, nowSec))
+      if (expired.length) {
+        yield* Effect.forEach(
+          expired,
+          (s) =>
+            rm(s.name, { force: true }).pipe(
+              Effect.tap(() => Effect.sync(() => say(`${s.name}: TTL expired; removed`))),
+              Effect.catch((e) => Effect.sync(() => say(`${s.name}: TTL expiry cleanup failed: ${e.message}`))),
+            ),
+          { concurrency: 4, discard: true },
+        )
+      }
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
       if (!awake.length) return
       const liveIds = provider.listRunning ? yield* provider.listRunning.pipe(Effect.catch(() => Effect.succeed(null))) : null
@@ -3452,6 +3634,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Not going by what this machine last saw: where it runs there may be nothing to go by,
         // and a run that could not read the schedules has to say so, not find nothing due.
         yield* sharing.pull
+        const expired = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && isExpired(s, now) && only(s))
+        if (expired.length) {
+          yield* Effect.forEach(
+            expired,
+            (s) =>
+              rm(s.name, { force: true }).pipe(
+                Effect.tap(() => Effect.sync(() => say(`${s.name}: TTL expired; removed`))),
+                Effect.catch(() => Effect.void),
+              ),
+            { concurrency: 4, discard: true },
+          )
+        }
         const scheduled = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && scheduleOf(s.plugins.core?.wake) && only(s))
         const outcomes: WakeOutcome[] = []
         for (const listed of scheduled) {
@@ -3785,7 +3979,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, openFileWrite, readFileStream, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

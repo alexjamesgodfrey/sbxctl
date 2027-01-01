@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto"
 import { rmSync } from "node:fs"
 import { bridgeDirectTunnelLoopback } from "../../core/loopback-bridge.ts"
 import type { ExecResult, SidecarSpec } from "../../core/plugin.ts"
-import { SbxError, type DirectTunnel } from "../../core/provider.ts"
+import { SbxError, type DirectTunnel, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream } from "../../core/provider.ts"
 import {
   AgentClient,
   AgentRequestError,
@@ -1187,6 +1187,105 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     }
   }
 
+  const tryAgentOpenFileWrite = async (
+    podName: string,
+    filePath: string,
+    options?: FileWriteOptions,
+    running?: RunningAgentRef,
+  ): Promise<FileWriteStream | null> => {
+    const resolved = await resolveAgentTarget(podName, running)
+    if (!resolved) return null
+    const uploadId = randomBytes(12).toString("hex")
+    const timeoutMs = (options?.timeoutSeconds ?? 600) * 1000
+    let size = 0
+    let firstChunk = true
+    let closed = false
+    // Probe with an empty append (creates tmp file if route exists; returns 404 on older agent.py).
+    try {
+      await resolved.client.putFileChunk(resolved.target, {
+        path: filePath,
+        uploadId,
+        op: "append",
+        mkdir: options?.mkdir ?? true,
+        ...(options?.user ? { user: options.user } : {}),
+        chunk: new Uint8Array(),
+        timeoutMs,
+      })
+      firstChunk = false
+    } catch (cause) {
+      if (cause instanceof AgentUnavailableError) return null
+      if (cause instanceof AgentRequestError && cause.status === 404 && !/no such file/i.test(cause.message)) return null
+      throw cause
+    }
+    return {
+      write: async (chunk: Uint8Array) => {
+        if (closed) throw new Error("file write stream is closed")
+        size += chunk.byteLength
+        const maxChunk = 256 * 1024
+        for (let off = 0; off < chunk.byteLength; off += maxChunk) {
+          const slice = chunk.subarray(off, Math.min(off + maxChunk, chunk.byteLength))
+          await resolved.client.putFileChunk(resolved.target, {
+            path: filePath,
+            uploadId,
+            op: "append",
+            ...(firstChunk ? { mkdir: options?.mkdir ?? true } : {}),
+            ...(options?.user ? { user: options.user } : {}),
+            chunk: slice,
+            timeoutMs,
+          })
+          firstChunk = false
+        }
+      },
+      close: async () => {
+        if (closed) return { size }
+        closed = true
+        const res = await resolved.client.putFileChunk(resolved.target, {
+          path: filePath,
+          uploadId,
+          op: "commit",
+          ...(options?.mode ? { mode: options.mode } : {}),
+          ...(options?.user ? { user: options.user } : {}),
+          timeoutMs,
+        })
+        return { size: res.size }
+      },
+      abort: async () => {
+        if (closed) return
+        closed = true
+        await resolved.client
+          .putFileChunk(resolved.target, {
+            path: filePath,
+            uploadId,
+            op: "abort",
+            ...(options?.user ? { user: options.user } : {}),
+            timeoutMs: 15_000,
+          })
+          .catch(() => {})
+      },
+    }
+  }
+
+  const tryAgentReadFileStream = async (
+    podName: string,
+    filePath: string,
+    options?: FileReadStreamOptions,
+    running?: RunningAgentRef,
+  ): Promise<ReadableStream<Uint8Array> | null> => {
+    const resolved = await resolveAgentTarget(podName, running)
+    if (!resolved) return null
+    try {
+      return await resolved.client.getFileStream(resolved.target, {
+        path: filePath,
+        ...(options?.user ? { user: options.user } : {}),
+        timeoutMs: (options?.timeoutSeconds ?? 600) * 1000,
+      })
+    } catch (cause) {
+      if (cause instanceof AgentUnavailableError) return null
+      if (cause instanceof AgentRequestError && cause.status === 404 && !/no such file/i.test(cause.message)) return null
+      throw cause
+    }
+  }
+
   const dispose = () => {
     unsubProxyRestart?.()
     unsubPodRemoved?.()
@@ -1233,6 +1332,8 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     openDirectTunnel,
     bridgeAgentTunnelLoopback,
     tryAgentExec,
+    tryAgentOpenFileWrite,
+    tryAgentReadFileStream,
     dispose,
   }
 }

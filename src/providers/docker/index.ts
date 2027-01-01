@@ -10,13 +10,14 @@
  * A volume is a named Docker volume (`docker volume ls`), which outlives the containers that mount
  * it and is in no snapshot. `sbx rm` leaves it; `docker volume rm NAME` removes it.
  */
-import { createHash } from "node:crypto"
+import { spawn } from "node:child_process"
+import { createHash, randomBytes } from "node:crypto"
 import { Effect, Layer } from "effect"
 import { validateExecEnv, validateExecUser } from "../../core/exec.ts"
-import { run } from "../../core/host.ts"
+import { run, sq } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 
 export interface DockerOptions {
   /** The docker CLI to use. */
@@ -144,6 +145,199 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         ),
       ),
     alive: runs(id),
+    openFileWrite: (filePath: string, opts?: FileWriteOptions): Effect.Effect<FileWriteStream, SbxError> =>
+      Effect.try({
+        try: () => {
+          const user = validateExecUser(opts?.user)
+          if (opts?.mode !== undefined && !/^[0-7]{3,4}$/.test(opts.mode)) {
+            throw new SbxError({ message: `invalid file mode ${JSON.stringify(opts.mode)}` })
+          }
+          const mkdir = opts?.mkdir ?? true
+          const tmp = `${filePath}.sbx-tmp-${randomBytes(6).toString("hex")}`
+          const dirStep = mkdir ? `mkdir -p "$(dirname "$p")" && ` : ""
+          const chmodStep = opts?.mode ? ` && chmod ${opts.mode} "$t"` : ""
+          const script = `p=${sq(filePath)}; t=${sq(tmp)}; ${dirStep}cat > "$t"${chmodStep}`
+          const args = ["exec", "-i", ...(user ? ["-u", user] : []), id, "bash", "-c", script]
+          const child = spawn(cli, args, { stdio: ["pipe", "ignore", "pipe"] })
+          let stderr = ""
+          let size = 0
+          let finished = false
+          let stdinErr: Error | null = null
+          let timedOut = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          if (opts?.timeoutSeconds && opts.timeoutSeconds > 0) {
+            timer = setTimeout(() => {
+              timedOut = true
+              stdinErr = new SbxError({ message: `docker write ${filePath}: timed out after ${opts.timeoutSeconds}s` })
+              try { child.kill("SIGKILL") } catch {}
+            }, opts.timeoutSeconds * 1000)
+            timer.unref?.()
+          }
+          child.stdin.on("error", (err) => {
+            stdinErr ??= err instanceof Error ? err : new Error(String(err))
+          })
+          child.stderr.on("data", (d) => { stderr += String(d) })
+          const exited = new Promise<number>((res, rej) => {
+            child.on("error", rej)
+            child.on("close", (code) => {
+              if (timer) clearTimeout(timer)
+              res(code ?? 1)
+            })
+          })
+          const cleanupTmp = () =>
+            run(cli, ["exec", ...(user ? ["-u", user] : []), id, "rm", "-f", tmp]).catch(() => {})
+          return {
+            write: (chunk: Uint8Array) =>
+              new Promise<void>((res, rej) => {
+                if (finished) return rej(new SbxError({ message: "file write stream is closed" }))
+                if (stdinErr) return rej(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || stdinErr.message}` }))
+                size += chunk.byteLength
+                let settled = false
+                const done = (err?: Error) => {
+                  if (settled) return
+                  settled = true
+                  child.stdin.off("drain", onDrain)
+                  child.stdin.off("error", onErr)
+                  child.stdin.off("close", onClose)
+                  if (err) rej(err)
+                  else res()
+                }
+                const onDrain = () => done()
+                const onErr = (err: Error) => {
+                  stdinErr ??= err
+                  done(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || err.message}` }))
+                }
+                const onClose = () => {
+                  if (!finished) {
+                    exited.then(
+                      (code) => done(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || `stream closed early (exit ${code})`}` })),
+                      (err) => done(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || String(err)}` })),
+                    )
+                  }
+                }
+                let ok = false
+                try {
+                  ok = child.stdin.write(chunk)
+                } catch (err) {
+                  return done(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || String(err)}` }))
+                }
+                if (ok) return done()
+                child.stdin.once("drain", onDrain)
+                child.stdin.once("error", onErr)
+                child.stdin.once("close", onClose)
+                void exited.then(
+                  (code) => done(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || `exit ${code}`}` })),
+                  (err) => done(new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || String(err)}` })),
+                )
+              }),
+            close: async () => {
+              if (finished) return { size }
+              finished = true
+              await new Promise<void>((res) => {
+                let done = false
+                const finish = () => {
+                  if (!done) {
+                    done = true
+                    res()
+                  }
+                }
+                try {
+                  child.stdin.end(finish)
+                } catch {
+                  finish()
+                }
+                void exited.then(finish, finish)
+              })
+              const code = await exited
+              if (timer) clearTimeout(timer)
+              if (timedOut) {
+                await cleanupTmp()
+                throw stdinErr ?? new SbxError({ message: `docker write ${filePath}: timed out after ${opts?.timeoutSeconds}s` })
+              }
+              if (code !== 0) {
+                await cleanupTmp()
+                throw new SbxError({ message: `docker write ${filePath}: ${stderr.trim() || stdinErr?.message || `exit ${code}`}` })
+              }
+              const mv = await run(cli, ["exec", ...(user ? ["-u", user] : []), id, "mv", "-f", tmp, filePath])
+              if (mv.code !== 0) {
+                await cleanupTmp()
+                throw new SbxError({ message: `docker commit ${filePath}: ${mv.stderr.trim() || `exit ${mv.code}`}` })
+              }
+              return { size }
+            },
+            abort: async () => {
+              if (finished) return
+              finished = true
+              if (timer) clearTimeout(timer)
+              try { child.kill("SIGKILL") } catch {}
+              await exited.catch(() => {})
+              await cleanupTmp()
+            },
+          }
+        },
+        catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: `docker openFileWrite: ${String(cause)}`, cause })),
+      }),
+    readFileStream: (filePath: string, opts?: FileReadStreamOptions): Effect.Effect<ReadableStream<Uint8Array>, SbxError> =>
+      Effect.try({
+        try: () => {
+          const user = validateExecUser(opts?.user)
+          const script = `p=${sq(filePath)}; if [ -d "$p" ]; then exit 67; fi; if [ ! -e "$p" ]; then exit 66; fi; cat "$p"`
+          const args = ["exec", ...(user ? ["-u", user] : []), id, "bash", "-c", script]
+          const child = spawn(cli, args, { stdio: ["ignore", "pipe", "pipe"] })
+          let stderr = ""
+          let settled = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          child.stderr.on("data", (d) => { stderr += String(d) })
+          const clearTimer = () => {
+            if (timer) {
+              clearTimeout(timer)
+              timer = undefined
+            }
+          }
+          return new ReadableStream<Uint8Array>({
+            start(controller) {
+              if (opts?.timeoutSeconds && opts.timeoutSeconds > 0) {
+                timer = setTimeout(() => {
+                  if (settled) return
+                  settled = true
+                  try { child.kill("SIGKILL") } catch {}
+                  controller.error(new SbxError({ message: `docker read ${filePath}: timed out after ${opts.timeoutSeconds}s` }))
+                }, opts.timeoutSeconds * 1000)
+                timer.unref?.()
+              }
+              child.stdout.on("data", (chunk: Buffer) => {
+                if (settled) return
+                controller.enqueue(new Uint8Array(chunk))
+                if ((controller.desiredSize ?? 0) <= 0) child.stdout.pause()
+              })
+              child.on("error", (err) => {
+                clearTimer()
+                if (settled) return
+                settled = true
+                controller.error(err)
+              })
+              child.on("close", (code) => {
+                clearTimer()
+                if (settled) return
+                settled = true
+                if (code === 66) controller.error(new SbxError({ message: `no such file: ${filePath}` }))
+                else if (code === 67) controller.error(new SbxError({ message: `path is a directory: ${filePath}` }))
+                else if (code !== 0) controller.error(new SbxError({ message: `docker read ${filePath}: ${stderr.trim() || `exit ${code}`}` }))
+                else controller.close()
+              })
+            },
+            pull() {
+              if (!settled) child.stdout.resume()
+            },
+            cancel() {
+              settled = true
+              clearTimer()
+              try { child.kill("SIGKILL") } catch {}
+            },
+          })
+        },
+        catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: `docker readFileStream: ${String(cause)}`, cause })),
+      }),
     snapshot: commit(id),
     terminate: docker("rm", ["rm", "-f", id]).pipe(Effect.asVoid),
     tunnelUrl: () => Effect.fail(new SbxError({ message: "the docker provider has no public tunnels" })),
@@ -177,6 +371,8 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         yield* prepareSubPaths(image, spec.volumes ?? [])
         const id = yield* docker("run", [
           "run", "-d", ...platform, "--name", request.name, "--hostname", request.name.replace(/^sbx-/, ""), "--label", "sbxctl=1",
+          ...(request.ephemeral ? ["--label", "sbxctl.ephemeral=1"] : []),
+          ...(request.noSnapshot ? ["--label", "sbxctl.no-snapshot=1"] : []),
           "--cpus", String(request.cpu), "--memory", `${request.memoryMiB}m`,
           ...Object.entries(spec.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
           ...volumeArgs(spec.volumes ?? []),
@@ -193,6 +389,11 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         const state = yield* inspect(id, ".State.Status")
         if (state === null) return { none: "the container is gone" }
         if (state !== "exited") return yield* new SbxError({ message: `docker: container ${id.slice(0, 12)} is ${state}, not stopped yet` })
+        const noSnap = yield* inspect(id, 'index .Config.Labels "sbxctl.no-snapshot"')
+        if (noSnap === "1") {
+          yield* docker("rm", ["rm", "-f", id])
+          return { none: "ephemeral sandbox (no snapshot)" }
+        }
         const snapshot = yield* commit(id)
         yield* docker("rm", ["rm", id])
         return { snapshot }

@@ -18,7 +18,7 @@ import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDi
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { parseEnvFlag, validateExecEnv, validateExecUser } from "./core/exec.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
-import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
+import { CONFIG_DIR, duration, parseDurationSeconds, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
 import { EXTERNAL, isExternalCommand, isGitCloneMode, publishedPorts, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
@@ -1046,7 +1046,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "ls": {
-      const v = values({ tag: { type: "string", multiple: true }, local: { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ tag: { type: "string", multiple: true }, local: { type: "boolean" }, ephemeral: { type: "boolean" }, all: { type: "boolean" }, json: { type: "boolean" } }).values
       // --tag KEY: it has that tag. --tag KEY=VALUE: and as that value. Several: all of them.
       let wanted: Array<readonly [string, string | undefined]> = []
       try {
@@ -1067,12 +1067,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           return undefined
         }
       }
-      const shown = (sandbox: Sandbox) =>
-        has(sandbox) &&
-        (only === undefined || sandbox.profile === only) &&
-        sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner) &&
-        // A delegator's caller lists only the sandboxes made for its delegation.
-        ((d) => !d || sameDelegation(d, sandbox.plugins.core?.delegation))(delegationOfContext(currentSandboxRequestContext()))
+      const shown = (sandbox: Sandbox) => {
+        const isEph = sandbox.plugins.core?.ephemeral === true
+        if (!v.all && (v.ephemeral ? !isEph : isEph)) return false
+        return (
+          has(sandbox) &&
+          (only === undefined || sandbox.profile === only) &&
+          sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner) &&
+          // A delegator's caller lists only the sandboxes made for its delegation.
+          ((d) => !d || sameDelegation(d, sandbox.plugins.core?.delegation))(delegationOfContext(currentSandboxRequestContext()))
+        )
+      }
       const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
       if (!v.local && only === undefined) {
         for (const n of root.names) {
@@ -2360,11 +2365,19 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, ephemeral: { type: "boolean" }, "no-snapshot": { type: "boolean" }, ttl: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
+      let ttlSeconds: number | undefined
+      if (v.ttl !== undefined) {
+        try {
+          ttlSeconds = parseDurationSeconds(v.ttl)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+      }
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -2390,6 +2403,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+                ...(v.ephemeral ? { ephemeral: true } : {}),
+                ...(v["no-snapshot"] ? { noSnapshot: true } : {}),
+                ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
                 ...(v.tag?.length ? { tags } : {}),
                 ...(v["wait-setup"] ? { waitSetup: true } : {}),
                 ...(v["no-start"] ? { start: false } : {}),

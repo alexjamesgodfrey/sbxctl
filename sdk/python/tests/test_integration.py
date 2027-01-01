@@ -454,6 +454,55 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
             self.assertEqual(get_ok.remote(), "ok")
             box.rm(force=True)
 
+    def test_streaming_files_and_ephemeral_ttl(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td)
+            src = local / "large.bin"
+            dst = local / "downloaded.bin"
+            payload = (bytes(range(256)) * 9000) + b"tail-bytes"  # >2.2 MiB
+            src.write_bytes(payload)
+
+            with Sandbox(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as sbx:
+                box = sbx.up("m2-box", ephemeral=True, ttl="15m")
+                self.assertTrue(box.info.ephemeral)  # type: ignore[union-attr]
+                self.assertIsNotNone(box.info.expires_at)  # type: ignore[union-attr]
+                # Ephemeral sandboxes are hidden from default ls()
+                self.assertEqual(sbx.ls(), ())
+                self.assertEqual([s.name for s in sbx.ls(include_ephemeral=True)], ["m2-box"])
+
+                # Streaming upload/download (>1 MiB auto-streams)
+                self.assertEqual(box.upload(src, "large.bin"), len(payload))
+                self.assertEqual(box.download("large.bin", dst), len(payload))
+                self.assertEqual(dst.read_bytes(), payload)
+
+                # Explicit iter_bytes & upload_stream
+                import io
+
+                self.assertEqual(box.upload_stream(io.BytesIO(payload), "streamed.bin"), len(payload))
+                self.assertEqual(b"".join(box.iter_bytes("streamed.bin")), payload)
+
+                # Ephemeral context manager defaults to ephemeral=True when on_exit="rm"
+                with sbx.ephemeral(ttl="5m") as eph:
+                    self.assertTrue(eph.info.ephemeral)  # type: ignore[union-attr]
+                self.assertEqual([s.name for s in sbx.ls(include_ephemeral=True)], ["m2-box"])
+
+            # Closing Sandbox (bridge EOF) auto-reaps owned ephemeral m2-box
+            with Sandbox(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as verify_sbx:
+                self.assertEqual(verify_sbx.ls(include_ephemeral=True), ())
+
 
 if __name__ == "__main__":
     unittest.main()
