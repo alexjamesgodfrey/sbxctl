@@ -7,7 +7,7 @@
 import { SbxError } from "./provider.ts"
 
 export const EXEC_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
-export const EXEC_USER_SEG_RE = /^[A-Za-z0-9._-]{1,64}$/
+export const EXEC_USER_SEG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/
 
 export interface ExecExtras {
   readonly env?: Readonly<Record<string, string>>
@@ -58,9 +58,10 @@ export const stdinToBytes = (stdin: string | Uint8Array): Uint8Array =>
   typeof stdin === "string" ? new TextEncoder().encode(stdin) : stdin
 
 const PYTHON_EXEC_WRAPPER = [
-  "import base64, grp, json, os, pwd, sys",
+  "import base64, grp, json, os, pwd, shutil, sys",
   "cfg = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))",
   "argv = cfg['argv']",
+  "orig_path = os.environ.get('PATH')",
   "env = dict(os.environ)",
   "user = cfg.get('user')",
   "if user:",
@@ -94,6 +95,9 @@ const PYTHON_EXEC_WRAPPER = [
   "        gid = pw.pw_gid",
   "    else:",
   "        gid = uid",
+  "    if uid < 0 or gid < 0:",
+  "        sys.stderr.write(f'sbx: invalid negative uid/gid for user {user}\\n')",
+  "        sys.exit(126)",
   "    if os.geteuid() == 0:",
   "        if g_part is not None or pw is None:",
   "            os.setgroups([gid])",
@@ -111,9 +115,14 @@ const PYTHON_EXEC_WRAPPER = [
   "        env['USER'] = pw.pw_name",
   "        env['LOGNAME'] = pw.pw_name",
   "        env['HOME'] = pw.pw_dir",
+  "    else:",
+  "        env.pop('USER', None)",
+  "        env.pop('LOGNAME', None)",
+  "        env['HOME'] = '/'",
   "for k, v in (cfg.get('env') or {}).items():",
   "    env[k] = v",
-  "os.execvpe(argv[0], argv, env)",
+  "exe = shutil.which(argv[0], path=orig_path) if argv and os.sep not in argv[0] else argv[0]",
+  "os.execvpe(exe or argv[0], argv, env)",
 ].join("\n")
 
 /**
@@ -127,11 +136,11 @@ export const wrapExecArgv = (
   const user = validateExecUser(opts.user)
   const env = validateExecEnv(opts.env)
   if (!user && !env) return [...argv]
-  if (!user && env) {
-    return ["env", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), "--", ...argv]
+  if (!user && env && argv[0] && !argv[0].startsWith("-") && !argv[0].includes("=")) {
+    return ["env", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...argv]
   }
   const payload = Buffer.from(JSON.stringify({ argv, ...(user ? { user } : {}), ...(env ? { env } : {}) }), "utf8").toString("base64")
-  return ["python3", "-c", PYTHON_EXEC_WRAPPER, payload]
+  return ["python3", "-I", "-c", PYTHON_EXEC_WRAPPER, payload]
 }
 
 /** Encode a command + optional env/user as a single `bash -c` invocation for shell-only transports (SSH). */

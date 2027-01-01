@@ -634,7 +634,7 @@ class SandboxInstance:
     ) -> int:
         p = Path(local_path).expanduser()
         if p.is_dir():
-            return self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, clean=clean, timeout=timeout)
+            return self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, user=user, clean=clean, timeout=timeout)
         return self.write_bytes(remote_path, p.read_bytes(), mode=mode, mkdir=mkdir, user=user, timeout=timeout)
 
     def upload_dir(
@@ -644,6 +644,7 @@ class SandboxInstance:
         *,
         exclude: Sequence[str] = (),
         mkdir: bool = True,
+        user: Optional[str] = None,
         clean: bool = False,
         timeout: Optional[float] = None,
     ) -> int:
@@ -653,7 +654,7 @@ class SandboxInstance:
         clean_step = 'rm -rf "$p" && ' if clean else ""
         mkdir_step = 'mkdir -p "$p" && ' if (mkdir or clean) else ""
         cmd = f"p={q_remote}\n{clean_step}{mkdir_step}base64 -d | tar -xzf - -C \"$p\""
-        self.run(cmd, stdin=encoded, timeout=timeout, check=True)
+        self.run(cmd, stdin=encoded, user=user, timeout=timeout, check=True)
         return file_count
 
     def download(

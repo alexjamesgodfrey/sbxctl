@@ -61,10 +61,11 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 SNAP_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 BOOT_FLAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 EXPORT_LINE_RE = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z")
-USER_SPEC_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}(?::[A-Za-z0-9._-]{1,64})?\Z")
+USER_SPEC_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,63})?\Z")
 _EXEC_AS_USER_PY = (
-    "import base64, grp, json, os, pwd, sys\n"
+    "import base64, grp, json, os, pwd, shutil, sys\n"
     "cfg = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))\n"
+    "orig_path = os.environ.get('PATH')\n"
     "parts = cfg['user'].split(':', 1)\n"
     "u_part, g_part = parts[0], (parts[1] if len(parts) > 1 else None)\n"
     "pw = None\n"
@@ -87,6 +88,8 @@ _EXEC_AS_USER_PY = (
     "    gid = pw.pw_gid\n"
     "else:\n"
     "    gid = uid\n"
+    "if uid < 0 or gid < 0:\n"
+    "    sys.stderr.write(f\"sbx: invalid negative uid/gid for user {cfg['user']}\\n\"); sys.exit(126)\n"
     "if os.geteuid() == 0:\n"
     "    if g_part is not None or pw is None:\n"
     "        os.setgroups([gid])\n"
@@ -102,12 +105,17 @@ _EXEC_AS_USER_PY = (
     "    env['USER'] = pw.pw_name\n"
     "    env['LOGNAME'] = pw.pw_name\n"
     "    env['HOME'] = pw.pw_dir\n"
+    "else:\n"
+    "    env.pop('USER', None)\n"
+    "    env.pop('LOGNAME', None)\n"
+    "    env['HOME'] = '/'\n"
     "for k, v in (cfg.get('env') or {}).items():\n"
     "    env[k] = v\n"
     "if cfg.get('cwd'):\n"
     "    os.chdir(cfg['cwd'])\n"
     "argv = cfg['cmd']\n"
-    "os.execvpe(argv[0], argv, env)\n"
+    "exe = shutil.which(argv[0], path=orig_path) if argv and os.sep not in argv[0] else argv[0]\n"
+    "os.execvpe(exe or argv[0], argv, env)\n"
 )
 INTERNAL_SBX_ENV_KEYS = frozenset({
     "SBX_RUN_DIR", "SBX_NITRO_DIR", "SBX_SNAPSHOT_DIR",
@@ -1405,12 +1413,13 @@ class SbxAgent:
         clean_req_env = {k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")}
         child_env = _clean_child_env()
         child_env.update(self._effective_claim_env())
-        child_env.update(clean_req_env)
+        if req_user is None:
+            child_env.update(clean_req_env)
 
         if req_user is not None:
             wrap_cfg = {"user": req_user, "cmd": list(cmd), "env": clean_req_env, **({"cwd": cwd} if cwd else {})}
             wrap_b64 = base64.b64encode(_j(wrap_cfg).encode("utf-8")).decode("ascii")
-            inner = ["python3", "-c", _EXEC_AS_USER_PY, wrap_b64]
+            inner = ["python3", "-I", "-c", _EXEC_AS_USER_PY, wrap_b64]
             if use_chroot:
                 _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
                 proc_cwd = None

@@ -609,7 +609,7 @@ class AsyncSandboxInstance:
     ) -> int:
         p = Path(local_path).expanduser()
         if await asyncio.to_thread(p.is_dir):
-            return await self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, clean=clean, timeout=timeout)
+            return await self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, user=user, clean=clean, timeout=timeout)
         raw = await asyncio.to_thread(p.read_bytes)
         return await self.write_bytes(remote_path, raw, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
 
@@ -620,6 +620,7 @@ class AsyncSandboxInstance:
         *,
         exclude: Sequence[str] = (),
         mkdir: bool = True,
+        user: Optional[str] = None,
         clean: bool = False,
         timeout: Optional[float] = None,
     ) -> int:
@@ -629,7 +630,7 @@ class AsyncSandboxInstance:
         clean_step = 'rm -rf "$p" && ' if clean else ""
         mkdir_step = 'mkdir -p "$p" && ' if (mkdir or clean) else ""
         cmd = f"p={q_remote}\n{clean_step}{mkdir_step}base64 -d | tar -xzf - -C \"$p\""
-        await self.run(cmd, stdin=encoded, timeout=timeout, check=True)
+        await self.run(cmd, stdin=encoded, user=user, timeout=timeout, check=True)
         return file_count
 
     async def download(
