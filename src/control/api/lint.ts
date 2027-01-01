@@ -56,6 +56,7 @@ export const TRANSPORT_ROUTES: Readonly<Record<string, string>> = {
   "/v1/board/{profile}/*": "a profile's board as the board serves it (its own clients, sandboxes' tokens); its operations are the board_* ones, made from its OpenAPI document",
   "/v1/call": "any command by its words, to its end (each command is an operation of its own too)",
   "/v1/run": "any command by its words, streamed as it runs",
+  "/v1/files": "raw streaming binary file upload and download (PUT/GET) with arbitrary byte lengths and application/octet-stream payloads",
 }
 
 const template = (path: string) => path.replace(/\{[^}]+\}/g, "{x}")

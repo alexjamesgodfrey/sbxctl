@@ -482,7 +482,7 @@ describe("the control plane", () => {
 
   test("a signed request wakes the sandbox and runs the command with the request; the same one again does nothing", async () => {
     const ran: Array<{ command: string; stdin?: string }> = []
-    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (ran.push({ command, stdin: call.stdin }), { stdout: "deployed 4f2a91c\n" }) : defaultExec(command, call)))
+    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (ran.push({ command, stdin: call.stdin === undefined ? undefined : String(call.stdin) }), { stdout: "deployed 4f2a91c\n" }) : defaultExec(command, call)))
     await asleep(w)
     const { webhook, secret } = await w.make("ada", { name: "deploy", wake: "api", command: "./deploy.sh", verify: "github", event: ["push", "pull_request.opened"] })
     expect(webhook).toMatchObject({ name: "deploy", profile: "team", action: "wake", sandbox: "api", owner: "ada", enabled: true, lastDelivery: null })
@@ -542,7 +542,7 @@ describe("the control plane", () => {
 
   test("a run is the profile's endpoint's, in a sandbox of its own, and its end is the delivery's", async () => {
     const inputs: string[] = []
-    const w = await world((command, call) => (command.includes("sbx-once") ? (inputs.push(call.stdin!), {}) : command.includes("setup-done") ? { stdout: "done\n0\n" } : defaultExec(command, call)))
+    const w = await world((command, call) => (command.includes("sbx-once") ? (inputs.push(String(call.stdin!)), {}) : command.includes("setup-done") ? { stdout: "done\n0\n" } : defaultExec(command, call)))
     const { webhook, secret } = await w.make("bo", { name: "jobs", run: true })
     const send = () => fetch(webhook.url, { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "idempotency-key": "one" }, body: '{"event":"built","n":1}' })
     expect((await send()).status).toBe(202)
@@ -587,7 +587,7 @@ describe("the control plane", () => {
 
   test("JSON is read as JSON whatever it is called (`curl -d` calls it a form), and a form as a form", async () => {
     const stdin: string[] = []
-    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (stdin.push(call.stdin!), {}) : defaultExec(command, call)))
+    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (stdin.push(String(call.stdin!)), {}) : defaultExec(command, call)))
     await asleep(w)
     const { webhook, secret } = await w.make("ada", { name: "deploy", wake: "api", command: "true" })
     const form = "application/x-www-form-urlencoded"
@@ -664,7 +664,7 @@ describe("the control plane", () => {
   test("a test with an event goes the way a real one does: signed, checked, and by the events it takes; --wait says how it ended", async () => {
     const seen: string[] = []
     let exit = 0
-    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (seen.push(call.stdin!), { code: exit, stdout: "done it\n" }) : defaultExec(command, call)))
+    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (seen.push(String(call.stdin!)), { code: exit, stdout: "done it\n" }) : defaultExec(command, call)))
     await asleep(w)
     const { secret } = await w.make("ada", { name: "prs", wake: "api", command: "x", verify: "github", event: ["pull_request.opened"] })
     const at = "/v1/profiles/team/webhooks/prs"

@@ -331,3 +331,96 @@ export const modalVolumeStore = (options: ModalVolumeStoreOptions, overrides: Mo
     },
   }
 }
+
+/** Upload raw binary files directly to a Modal Volume v2 without UTF-8 encoding/decoding. */
+export const modalVolumePutBytes = async (
+  options: ModalVolumeStoreOptions,
+  files: ReadonlyArray<{ readonly key: string; readonly bytes: Uint8Array }>,
+  overrides: ModalVolumeStoreOverrides = {},
+): Promise<void> => {
+  const volume = (options.volume === undefined ? DEFAULT_VOLUME : options.volume).trim()
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(volume)) {
+    throw new Error(`volume is the name of a Modal Volume, not ${JSON.stringify(options.volume)}`)
+  }
+  const envTokenId = process.env.MODAL_TOKEN_ID?.trim()
+  const envTokenSecret = process.env.MODAL_TOKEN_SECRET?.trim()
+  const hasEnvToken = Boolean(envTokenId && envTokenSecret)
+  if (!overrides.cpClient && !options.profile && !options.secret && !options.token && !hasEnvToken) {
+    throw new Error("modal-volume:// upload requires Modal credentials (~/.modal.toml profile, secret, MODAL_TOKEN_ID/MODAL_TOKEN_SECRET, or token)")
+  }
+  const environment = options.environment || "dev"
+  const blockSize = overrides.blockSize ?? BLOCK_SIZE
+  const fetchFn = overrides.fetch ?? globalThis.fetch
+  const resolveToken = async () => {
+    if (options.token) return options.token()
+    if (options.profile) return credentials(options.profile)
+    if (options.secret) {
+      const found = await secretFields(options.secret, "the Modal token", ["token_id", "token_secret"])
+      return { tokenId: found.token_id!, tokenSecret: found.token_secret! }
+    }
+    return { tokenId: envTokenId!, tokenSecret: envTokenSecret! }
+  }
+  let madeClient: ModalClient | undefined
+  try {
+    const client: ModalVolumeClient = overrides.cpClient
+      ? overrides.cpClient
+      : ((madeClient = new (await loadModal()).ModalClient({ ...(await resolveToken()), environment })).cpClient)
+    const respVol = await client.volumeGetOrCreate({
+      deploymentName: volume,
+      environmentName: environment,
+      objectCreationType: OBJECT_CREATION_TYPE_CREATE_IF_MISSING,
+      appId: "",
+      version: VOLUME_FS_VERSION_V2,
+    })
+    const actualVersion = respVol.metadata?.version || respVol.version
+    if (actualVersion === VOLUME_FS_VERSION_V1) {
+      throw new Error(`Modal volume "${volume}" is a v1 volume; dataset uploads require a v2 volume`)
+    }
+    const id = respVol.volumeId
+    for (const { key, bytes } of files) {
+      checkKey(key)
+      const blocks: Array<{ readonly data: Uint8Array; readonly sha256: Uint8Array; putResponse?: Uint8Array }> = []
+      for (let offset = 0; offset < bytes.byteLength; offset += blockSize) {
+        const data = bytes.subarray(offset, Math.min(offset + blockSize, bytes.byteLength))
+        const sha256 = new Uint8Array(createHash("sha256").update(data).digest())
+        blocks.push({ data, sha256 })
+      }
+      let remaining = 1
+      for (let tries = 0; tries < 3; tries++) {
+        const resp = await client.volumePutFiles2({
+          volumeId: id,
+          disallowOverwriteExistingFiles: false,
+          files: [
+            {
+              path: key,
+              size: bytes.byteLength,
+              blocks: blocks.map((b) => ({
+                contentsSha256: b.sha256,
+                ...(b.putResponse ? { putResponse: b.putResponse } : {}),
+              })),
+              mode: 0o644,
+            },
+          ],
+        })
+        remaining = resp.missingBlocks.length
+        if (remaining === 0) break
+        await Promise.all(
+          resp.missingBlocks.map(async (missing) => {
+            const block = blocks[missing.blockIndex]
+            if (!block) throw new Error(`Modal requested unknown block ${missing.blockIndex} for ${key}`)
+            const res = await fetchFn(missing.putUrl, {
+              method: "PUT",
+              body: Buffer.from(block.data.buffer, block.data.byteOffset, block.data.byteLength),
+              headers: { "Content-Type": "application/octet-stream" },
+            })
+            if (!res.ok) throw new Error(`block upload failed (HTTP ${res.status})`)
+            block.putResponse = new Uint8Array(await res.arrayBuffer())
+          }),
+        )
+      }
+      if (remaining > 0) throw new Error(`Modal still reported ${remaining} missing block(s) after upload`)
+    }
+  } finally {
+    madeClient?.close()
+  }
+}

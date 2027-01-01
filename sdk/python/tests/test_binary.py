@@ -106,6 +106,31 @@ class BinaryResolutionTests(unittest.TestCase):
                 with self.assertRaises(SbxBinaryNotFoundError):
                     binary_mod.resolve_bridge_command()
 
+    def test_guest_cli_detection_raises_actionable_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            guest_sbx = root / "sbx"
+            guest_sbx.write_text(
+                "#!/bin/sh\necho \"sbx (inside a sandbox): the sandbox's own sbx\"\n",
+                encoding="utf-8",
+            )
+            guest_sbx.chmod(0o755)
+            fake_mod = root / "sub" / "_binary.py"
+            fake_mod.parent.mkdir(parents=True)
+            fake_mod.write_text("", encoding="utf-8")
+            clean_env = {k: v for k, v in os.environ.items() if k != "SBX_BIN"}
+            with (
+                mock.patch.object(binary_mod, "__file__", str(fake_mod)),
+                mock.patch.object(binary_mod, "is_in_sandbox", return_value=False),
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch("shutil.which", side_effect=lambda n: str(guest_sbx) if n == "sbx" else None),
+            ):
+                with self.assertRaises(SbxBinaryNotFoundError) as ctx:
+                    binary_mod.resolve_bridge_command()
+                msg = str(ctx.exception)
+                self.assertIn("control_url", msg)
+                self.assertIn("SBX_CONTROL_URL", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

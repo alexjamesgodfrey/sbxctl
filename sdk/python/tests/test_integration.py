@@ -382,6 +382,161 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
             ) as verify_async_sbx:
                 self.assertEqual(verify_async_sbx.ls(), ())
 
+    def test_exec_env_user_binary_stdin_resources_and_resize(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        current_uid = str(os.getuid())
+        with Sandbox(
+            profile="local",
+            cwd=REPO_ROOT,
+            env=base_env,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+        ) as sbx:
+            box = sbx.up("m1-box", cpu=2, memory="4G")
+            self.assertIsNotNone(box.info)
+            self.assertIsNotNone(box.info.resources)  # type: ignore[union-attr]
+            self.assertEqual(box.info.resources.cpu, 2.0)  # type: ignore[union-attr]
+            self.assertEqual(box.info.resources.memory_mib, 4096)  # type: ignore[union-attr]
+
+            # tags() must preserve resources on self.info
+            box.tags(set={"k": "v"})
+            self.assertEqual(box.info.resources.memory_mib, 4096)  # type: ignore[union-attr]
+
+            # env, user (current uid works even when non-root), and raw binary stdin
+            raw_stdin = b"\x00\xff\xfe\x01hello\x00world"
+            res = box.run(
+                "python3 -c 'import hashlib, os, sys; data = sys.stdin.buffer.read(); print(os.environ[\"EVAL_KEY\"], hashlib.sha256(data).hexdigest())'",
+                env={"EVAL_KEY": "ok-val"},
+                user=current_uid,
+                stdin=raw_stdin,
+                check=True,
+            )
+            import hashlib
+
+            self.assertEqual(res.stdout.strip(), f"ok-val {hashlib.sha256(raw_stdin).hexdigest()}")
+
+            # stream() supports env + binary stdin
+            chunks = list(
+                box.stream(
+                    "python3 -c 'import os, sys; print(os.environ[\"S_KEY\"], len(sys.stdin.buffer.read()))'",
+                    env={"S_KEY": "streamed"},
+                    stdin=raw_stdin,
+                    check=True,
+                )
+            )
+            self.assertEqual("".join(chunks).strip(), f"streamed {len(raw_stdin)}")
+
+            # file.* with user=
+            box.write_bytes("u/test.bin", raw_stdin, user=current_uid)
+            self.assertEqual(box.read_bytes("u/test.bin", user=current_uid), raw_stdin)
+            self.assertTrue(box.stat("u/test.bin", user=current_uid).is_file)
+            self.assertEqual([e.name for e in box.list_dir("u", user=current_uid)], ["test.bin"])
+            self.assertTrue(box.rm_file("u/test.bin", user=current_uid))
+
+            # resize() updates SandboxInfo and returns ResizeResult
+            resized = box.resize(cpu=4, memory="8G", wake=False)
+            self.assertTrue(resized.changed)
+            self.assertEqual(resized.resources.cpu, 4.0)
+            self.assertEqual(resized.resources.memory_mib, 8192)
+            self.assertEqual(box.info.resources.cpu, 4.0)  # type: ignore[union-attr]
+            self.assertEqual(box.info.resources.memory_mib, 8192)  # type: ignore[union-attr]
+
+            # Pool & RemoteFunction forward cpu/memory cleanly
+            with sbx.pool(size=1, cpu=2, memory=2048, on_exit="rm") as pool:
+                with pool.acquire() as worker:
+                    self.assertEqual(worker.info.resources.cpu, 2.0)  # type: ignore[union-attr]
+                    self.assertEqual(worker.info.resources.memory_mib, 2048)  # type: ignore[union-attr]
+
+            @sbx.function(cpu=2, memory="2G")
+            def get_ok() -> str:
+                return "ok"
+
+            self.assertEqual(get_ok.remote(), "ok")
+            box.rm(force=True)
+
+    def test_streaming_files_and_ephemeral_ttl(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td)
+            src = local / "large.bin"
+            dst = local / "downloaded.bin"
+            payload = (bytes(range(256)) * 9000) + b"tail-bytes"  # >2.2 MiB
+            src.write_bytes(payload)
+
+            with Sandbox(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as sbx:
+                box = sbx.up("m2-box", ephemeral=True, ttl="15m")
+                self.assertTrue(box.info.ephemeral)  # type: ignore[union-attr]
+                self.assertIsNotNone(box.info.expires_at)  # type: ignore[union-attr]
+                # Ephemeral sandboxes are hidden from default ls()
+                self.assertEqual(sbx.ls(), ())
+                self.assertEqual([s.name for s in sbx.ls(include_ephemeral=True)], ["m2-box"])
+
+                # Streaming upload/download (>1 MiB auto-streams)
+                self.assertEqual(box.upload(src, "large.bin"), len(payload))
+                self.assertEqual(box.download("large.bin", dst), len(payload))
+                self.assertEqual(dst.read_bytes(), payload)
+
+                # Explicit iter_bytes & upload_stream
+                import io
+
+                self.assertEqual(box.upload_stream(io.BytesIO(payload), "streamed.bin"), len(payload))
+                self.assertEqual(b"".join(box.iter_bytes("streamed.bin")), payload)
+
+                # Ephemeral context manager defaults to ephemeral=True when on_exit="rm"
+                with sbx.ephemeral(ttl="5m") as eph:
+                    self.assertTrue(eph.info.ephemeral)  # type: ignore[union-attr]
+                self.assertEqual([s.name for s in sbx.ls(include_ephemeral=True)], ["m2-box"])
+
+            # Closing Sandbox (bridge EOF) auto-reaps owned ephemeral m2-box
+            with Sandbox(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as verify_sbx:
+                self.assertEqual(verify_sbx.ls(include_ephemeral=True), ())
+
+    def test_overrides_and_gpu_plan_and_resize(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        with Sandbox(
+            profile="local",
+            cwd=REPO_ROOT,
+            env=base_env,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+        ) as sbx:
+            planned = sbx.plan(
+                "ov-plan",
+                timeout="4h",
+                idle_timeout=0,
+                workdir="/task/app",
+            )
+            self.assertEqual(planned["resources"]["timeoutHours"], 4)
+            self.assertEqual(planned["resources"]["idleMinutes"], 0)
+            self.assertEqual(planned["guest"]["env"]["SBX_WORKDIR"], "/task/app")
+
+            # Local test provider lacks "gpu" capability -> raises SbxUnsupportedError
+            from sbxctl.errors import SbxUnsupportedError
+
+            with self.assertRaises(SbxUnsupportedError):
+                sbx.plan("ov-gpu", gpu="T4:2")
+
+            # Passing block_network + egress_allow fails clearly
+            with self.assertRaises(Exception):
+                sbx.plan("bad-eg", block_network=True, egress_allow=["example.com"])
+
+            box = sbx.up("ov-live", timeout=1800, idle_timeout=0, workdir="/task/live")
+            self.assertEqual(box.workdir, "/task/live")
+            self.assertTrue(box.run("pwd").ok)
+            box.rm(force=True)
+
 
 if __name__ == "__main__":
     unittest.main()

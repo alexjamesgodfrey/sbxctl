@@ -52,7 +52,7 @@ describe("the command table", () => {
     }
     // Not for people: the ssh plugin's own, one the CLI runs on itself, and what a control plane
     // and the machines that use a profile through one ask of each other (control/server.ts).
-    for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help", "_records", "_instance", "_provider", "_connect", "_secret"]) handled.delete(internal)
+    for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help", "_records", "_instance", "_provider", "_image", "_connect", "_secret"]) handled.delete(internal)
     const listed = new Set(COMMANDS.map((c) => c.name.split(" ")[0]!))
     expect([...handled].sort()).toEqual([...listed].sort())
   })
@@ -626,14 +626,14 @@ describe("the CLI, as an agent runs it", () => {
     expect(help.stdout).toContain(plugin.summary)
     // What follows the `--` of `run`, or its sandbox, is the sandbox's own.
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
-    expect(sbx("run", "--help").stdout).toBe("usage: sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...\n  run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)\n")
+    expect(sbx("run", "--help").stdout).toBe("usage: sbx run NAME [--cwd DIR] [--timeout SECONDS] [--env K=V] [--user USER] [--stdin] -- COMMAND...\n  run a command in a sandbox (stdout streams as it runs; --env sets environment variables, --user runs as USER, --stdin forwards standard input)\n")
     expect(sbx("run", "x", "--cwd", "/work", "--help", "--", "ls").stdout).toStartWith("usage: sbx run NAME [--cwd DIR]")
     // After the sandbox's name without `--`: still sbx's help, and a dash-word that is not run's is refused.
     expect(sbx("run", "x", "--help").stdout).toStartWith("usage: sbx run NAME [--cwd DIR]")
     const odd = sbx("run", "x", "-la")
-    expect([odd.code, odd.stderr]).toEqual([2, "sbx: -la is not an option of run here: its options go before --, and a command that starts with a dash goes after it (sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...)\n"])
+    expect([odd.code, odd.stderr]).toEqual([2, "sbx: -la is not an option of run here: its options go before --, and a command that starts with a dash goes after it (sbx run NAME [--cwd DIR] [--timeout SECONDS] [--env K=V] [--user USER] [--stdin] -- COMMAND...)\n"])
     // An option it does not have: the command's usage, not advice about dashes.
-    expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--tag KEY[=VALUE]] [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)\n")
+    expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--tag KEY[=VALUE]] [--local] [--ephemeral] [--all] [--json]\n  all sandboxes, every profile (shared ones: everyone's); hides ephemeral ones unless --ephemeral (only ephemeral) or --all (both); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)\n")
   }, 60_000)
 
   test("a command that does not exist exits 2 and says what there is", () => {

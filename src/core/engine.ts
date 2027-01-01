@@ -9,32 +9,40 @@
 import { delegationContext, delegationFrom, delegationOfContext, notForDelegation, sameDelegation, stampContext } from "./delegation.ts"
 import { randomBytes } from "node:crypto"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Schedule } from "effect"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { currentRequestContext, envOf, currentSandboxRequestContext, readStdinText } from "./context.ts"
+import { validateExecEnv, validateExecUser } from "./exec.ts"
 import { assemble, bootFromStdin, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
+import { checkedImage } from "./config.ts"
 import { orderedSteps } from "./image.ts"
+import { checkS3Allow, customImageHash, normalizeS3Mount, validateMountPath } from "./mounts.ts"
+import type { S3MountSpec } from "./plugin.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SidecarSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
-import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, secretOwner, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type PreparedInstance, type ProviderInstance } from "./provider.ts"
+import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, OUTBOUND_CIDR_RE, OUTBOUND_DOMAIN_RE, ownSecret, publishedPorts, secretOf, secretOwner, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { EDGE_BOOT_NOTE, sealEdgeSecrets, verifySandboxToken, type SecretWhose } from "../control/sandbox-token.ts"
 import { originOf } from "./repo.ts"
 import {
   effectiveResourcesOf,
+  formatGpu,
   parseCpu,
+  parseGpu,
   parseMemoryMiB,
   resourceOverrideOf,
   runningResourcesOf,
+  toCoreResources,
   toCoreSize,
   type ResourceOverride,
   type SandboxResources,
 } from "./resources.ts"
+import { isLocked } from "./toml.ts"
 import { emitControlBootEvent, emitControlCreated, runWithQuietStdout, served, servedAdmin, type PersonInfo } from "./served.ts"
 import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCurrentCaller } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
@@ -213,13 +221,27 @@ export interface Verdict {
 export interface RunOptions {
   readonly cwd?: string
   readonly timeoutSeconds?: number
-  readonly stdin?: string
+  readonly stdin?: string | Uint8Array
+  readonly env?: Readonly<Record<string, string>>
+  readonly user?: string
 }
 
 export interface ExecOptions extends RunOptions {
   readonly onStdout?: (chunk: string) => void
   /** What `onStdout` was given is not wanted in the result too (`ProviderInstance.exec`). */
   readonly onlyStream?: boolean
+}
+
+export interface CustomImageSpec {
+  readonly base?: string
+  readonly commands?: ReadonlyArray<string>
+}
+
+export interface BuiltImage {
+  readonly imageId: string
+  readonly provider: string
+  readonly hash: string
+  readonly cached: boolean
 }
 
 export interface UpOptions {
@@ -268,6 +290,30 @@ export interface UpOptions {
   readonly cpu?: number
   /** Override memory size in MiB for this sandbox (saved per-sandbox on create or wake when asleep). */
   readonly memoryMiB?: number
+  /** Override GPU spec for this sandbox (e.g. "T4", "A100:2", or "none" to clear profile default). */
+  readonly gpu?: string
+  /** Override lifetime timeout in seconds (allowed to increase or decrease unless locked). */
+  readonly timeoutSeconds?: number
+  /** Override idle sleep timeout in minutes (0 disables idle sleep; allowed to increase or decrease unless locked). */
+  readonly idleMinutes?: number
+  /** Override working directory on sandbox creation (must be absolute, no `..`, no whitespace/NUL). */
+  readonly workdir?: string
+  /** Strictly block all outbound network access (tightening-only; cannot combine with non-empty `egressAllow`). */
+  readonly blockNetwork?: boolean
+  /** Restrict outbound access to these domains/CIDRs (tightening-only; subset of profile allowlist when restricted). */
+  readonly egressAllow?: ReadonlyArray<string>
+  /** Prebuilt image ID or custom image spec (`Image.from_registry(...)`) for a new sandbox. */
+  readonly image?: string | CustomImageSpec
+  /** Per-sandbox persistent named volumes mounted at creation time. */
+  readonly volumes?: ReadonlyArray<VolumeMountSpec>
+  /** Per-sandbox S3 bucket/prefix or `.rafs` dataset mounts. */
+  readonly s3Mounts?: ReadonlyArray<S3MountSpec>
+  /** Ephemeral sandbox: no exit snapshot by default, hidden from default `ls`, auto-reaped on exit/TTL. */
+  readonly ephemeral?: boolean
+  /** Disable exit snapshotting for this sandbox (refuses `sleep`). */
+  readonly noSnapshot?: boolean
+  /** Maximum lifetime in seconds; auto-reaped once expired. */
+  readonly ttlSeconds?: number
   /** Pre-staged resources returned by `SandboxProviderShape.prepare` (used internally by `resize`). */
   readonly prepared?: PreparedInstance
   /** Non-persisted per-request context passed into plugin hooks for this boot only. */
@@ -277,6 +323,7 @@ export interface UpOptions {
 export interface ResizeOptions {
   readonly cpu?: number
   readonly memoryMiB?: number
+  readonly gpu?: string
   readonly reset?: boolean
   readonly wake?: boolean
   readonly waitSetup?: boolean
@@ -337,7 +384,7 @@ export interface Plan {
    * the layers that image lacks. */
   readonly image: { readonly base: string; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }>; readonly prebuilt?: string }
   /** `lifetimeLimit` false: the provider has no limit, and `timeoutHours` applies to nothing. */
-  readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; lifetimeLimit: boolean; region?: string }
+  readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; lifetimeLimit: boolean; idleMinutes?: number; gpu?: string; gpuCount?: number; region?: string }
   readonly spec: SandboxSpec
   readonly guest: { readonly env: Readonly<Record<string, string>>; readonly oneShot: ReadonlyArray<string>; readonly files: ReadonlyArray<string> }
 }
@@ -346,6 +393,15 @@ export interface PlanOptions {
   readonly repo?: string
   readonly repos?: ReadonlyArray<string>
   readonly clone?: GitCloneMode
+  readonly gpu?: string
+  readonly timeoutSeconds?: number
+  readonly idleMinutes?: number
+  readonly workdir?: string
+  readonly blockNetwork?: boolean
+  readonly egressAllow?: ReadonlyArray<string>
+  readonly image?: string
+  readonly volumes?: ReadonlyArray<VolumeMountSpec>
+  readonly s3Mounts?: ReadonlyArray<S3MountSpec>
 }
 
 /** Whether an edge may fetch a sandbox's secrets from `url`: https, or plain http to a control
@@ -540,9 +596,197 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     }
     const effectiveCloneOf = (sandbox: Sandbox): GitCloneMode => cloneOf(sandbox) ?? settings.git.clone ?? "full"
 
+    const lockedRules = profile.locked ?? []
+    const defaultGpuSpec = settings.gpu ? parseGpu(settings.gpu) : null
+    const defaultResources = (): SandboxResources => ({
+      cpu: settings.cpu,
+      memoryMiB: settings.memoryMiB,
+      ...(defaultGpuSpec ? { gpu: defaultGpuSpec.gpu, gpuCount: defaultGpuSpec.gpuCount } : {}),
+    })
+
+    const overridesOf = (sandbox: Sandbox): { readonly timeoutSeconds?: number; readonly idleMinutes?: number } => {
+      const raw = sandbox.plugins.core?.overrides
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
+      const r = raw as { timeout_seconds?: unknown; idle_minutes?: unknown }
+      const timeoutSeconds = typeof r.timeout_seconds === "number" && Number.isFinite(r.timeout_seconds) && r.timeout_seconds > 0 ? r.timeout_seconds : undefined
+      const idleMinutes = typeof r.idle_minutes === "number" && Number.isFinite(r.idle_minutes) && r.idle_minutes >= 0 ? r.idle_minutes : undefined
+      return {
+        ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+        ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+      }
+    }
+
+    const egressOverrideOf = (sandbox: Sandbox): { readonly blockNetwork?: boolean; readonly allow?: ReadonlyArray<string> } | null => {
+      const raw = sandbox.plugins.core?.egress
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+      const r = raw as { block_network?: unknown; allow?: unknown }
+      const blockNetwork = typeof r.block_network === "boolean" ? r.block_network : undefined
+      const allow = Array.isArray(r.allow) && r.allow.every((x) => typeof x === "string") ? (r.allow as string[]) : undefined
+      if (blockNetwork === undefined && allow === undefined) return null
+      return { ...(blockNetwork !== undefined ? { blockNetwork } : {}), ...(allow !== undefined ? { allow } : {}) }
+    }
+
+    const validateWorkdir = (raw: string): string => {
+      if (!raw || !raw.startsWith("/") || raw.includes("\0") || /\s/.test(raw) || raw.split("/").includes("..")) {
+        throw fail(`--workdir must be an absolute path without "..", whitespace, or NUL, not ${JSON.stringify(raw)}`)
+      }
+      return raw.length > 1 ? raw.replace(/\/+$/, "") : "/"
+    }
+
+    const normalizeEgressList = (entries: ReadonlyArray<string>): string[] => {
+      const out: string[] = []
+      for (const raw of entries) {
+        const trimmed = raw.trim()
+        const normalized = trimmed.includes("/") ? trimmed : trimmed.toLowerCase()
+        if (!normalized || (!OUTBOUND_DOMAIN_RE.test(normalized) && !OUTBOUND_CIDR_RE.test(normalized))) {
+          throw fail(`invalid --egress-allow entry ${JSON.stringify(raw)}: expected a domain (optionally *.domain) or CIDR`)
+        }
+        if (!out.includes(normalized)) out.push(normalized)
+      }
+      return out
+    }
+
+    const parseCidr = (raw: string): { readonly family: 4 | 6; readonly network: bigint; readonly prefixLen: number } | null => {
+      const slash = raw.indexOf("/")
+      if (slash <= 0) return null
+      const ip = raw.slice(0, slash)
+      const prefixStr = raw.slice(slash + 1)
+      if (!/^\d+$/.test(prefixStr)) return null
+      const prefixLen = Number(prefixStr)
+      if (!ip.includes(":")) {
+        const octets = ip.split(".")
+        if (octets.length !== 4 || prefixLen < 0 || prefixLen > 32) return null
+        let val = 0n
+        for (const o of octets) {
+          if (!/^\d+$/.test(o)) return null
+          const n = Number(o)
+          if (n < 0 || n > 255) return null
+          val = (val << 8n) | BigInt(n)
+        }
+        return { family: 4, network: val, prefixLen }
+      }
+      if (prefixLen < 0 || prefixLen > 128) return null
+      const halves = ip.split("::")
+      if (halves.length > 2) return null
+      const left = halves[0] ? halves[0].split(":").filter(Boolean) : []
+      const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : []
+      const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0
+      if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null
+      const groups = [...left, ...Array<string>(missing).fill("0"), ...right]
+      if (groups.length !== 8) return null
+      let val = 0n
+      for (const g of groups) {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null
+        val = (val << 16n) | BigInt(parseInt(g, 16))
+      }
+      return { family: 6, network: val, prefixLen }
+    }
+
+    const outboundCovers = (allowedEntry: string, candidate: string): boolean => {
+      const a = allowedEntry.toLowerCase()
+      const c = candidate.toLowerCase()
+      if (a === c) return true
+      const aCidr = parseCidr(a)
+      const cCidr = parseCidr(c)
+      if (aCidr && cCidr && aCidr.family === cCidr.family) {
+        if (cCidr.prefixLen < aCidr.prefixLen) return false
+        const width = aCidr.family === 4 ? 32n : 128n
+        const shift = width - BigInt(aCidr.prefixLen)
+        return (aCidr.network >> shift) === (cCidr.network >> shift)
+      }
+      if (a.startsWith("*.")) {
+        const suffix = a.slice(1) // ".example.com"
+        if (c.startsWith("*.")) return c.slice(2).endsWith(suffix)
+        if (!c.includes("/")) return c.endsWith(suffix)
+      }
+      return false
+    }
+
+    const validateSandboxOverrides = (opts: {
+      readonly timeoutSeconds?: number
+      readonly idleMinutes?: number
+      readonly workdir?: string
+      readonly blockNetwork?: boolean
+      readonly egressAllow?: ReadonlyArray<string>
+      readonly gpu?: string
+    }): Effect.Effect<
+      {
+        readonly timeoutSeconds?: number
+        readonly idleMinutes?: number
+        readonly workdir?: string
+        readonly blockNetwork?: boolean
+        readonly egressAllow?: ReadonlyArray<string>
+        readonly gpuOverride?: string | null
+      },
+      SbxError
+    > =>
+      Effect.gen(function* () {
+        if (opts.timeoutSeconds !== undefined) {
+          if (!Number.isFinite(opts.timeoutSeconds) || opts.timeoutSeconds <= 0) {
+            return yield* fail(`--timeout must be a positive duration, not ${JSON.stringify(opts.timeoutSeconds)}`)
+          }
+          if (isLocked("sandbox.timeout_hours", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks sandbox.timeout_hours; per-sandbox --timeout is not allowed`)
+          }
+        }
+        if (opts.idleMinutes !== undefined) {
+          if (!Number.isFinite(opts.idleMinutes) || opts.idleMinutes < 0) {
+            return yield* fail(`--idle-minutes must be 0 or greater (0 disables idle sleep), not ${JSON.stringify(opts.idleMinutes)}`)
+          }
+          if (isLocked("sandbox.idle_minutes", lockedRules) || isLocked("sleep.idle_minutes", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks idle_minutes; per-sandbox --idle-minutes is not allowed`)
+          }
+        }
+        let workdir: string | undefined
+        if (opts.workdir !== undefined) {
+          if (isLocked("sandbox.workdir", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks sandbox.workdir; per-sandbox --workdir is not allowed`)
+          }
+          workdir = yield* Effect.try({ try: () => validateWorkdir(opts.workdir!), catch: asSbx("workdir") })
+        }
+        let egressAllow: string[] | undefined
+        if (opts.blockNetwork !== undefined || opts.egressAllow !== undefined) {
+          if (isLocked("egress.allow", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks egress.allow; per-sandbox egress overrides are not allowed`)
+          }
+          if (opts.egressAllow !== undefined) {
+            egressAllow = yield* Effect.try({ try: () => normalizeEgressList(opts.egressAllow!), catch: asSbx("egress-allow") })
+          }
+          if (opts.blockNetwork === true && egressAllow && egressAllow.length > 0) {
+            return yield* fail(`cannot combine --block-network with non-empty --egress-allow`)
+          }
+        }
+        let gpuOverride: string | null | undefined
+        if (opts.gpu !== undefined) {
+          if (isLocked("sandbox.gpu", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks sandbox.gpu; per-sandbox --gpu is not allowed`)
+          }
+          const parsed = yield* Effect.try({ try: () => parseGpu(opts.gpu!), catch: asSbx("gpu") })
+          gpuOverride = parsed ? formatGpu(parsed)! : null
+        }
+        return {
+          ...(opts.timeoutSeconds !== undefined ? { timeoutSeconds: Math.ceil(opts.timeoutSeconds) } : {}),
+          ...(opts.idleMinutes !== undefined ? { idleMinutes: opts.idleMinutes } : {}),
+          ...(workdir !== undefined ? { workdir } : {}),
+          ...(opts.blockNetwork !== undefined ? { blockNetwork: opts.blockNetwork } : {}),
+          ...(egressAllow !== undefined ? { egressAllow } : {}),
+          ...(gpuOverride !== undefined ? { gpuOverride } : {}),
+        }
+      })
+
+    const ensureGpuCapability = (res: SandboxResources): Effect.Effect<void, SbxError> => {
+      if (!res.gpu) return Effect.void
+      if (provider.capabilities.has("gpu")) return Effect.void
+      const hasModal = providersOf(profile).some((p) => p.name === "modal")
+      return fail(
+        `the ${provider.name} provider does not support GPUs (${formatGpu(res)})${hasModal ? "; try --provider modal" : ""}`,
+      )
+    }
+
     const info = (sandbox: Sandbox, firstBoot: boolean, unattended = false, skipStart = false): SandboxInfo => {
       const others = extraRepos(sandbox, settings.repos)
       const clone = cloneOf(sandbox)
+      const overrides = overridesOf(sandbox)
       return {
         name: sandbox.name,
         repo: sandbox.repo,
@@ -557,6 +801,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ...(scratchOf(sandbox) ? { scratch: true } : {}),
         ...(unattended ? { unattended: true } : {}),
         ...(skipStart ? { skipStart: true } : {}),
+        ...(overrides.idleMinutes !== undefined ? { idleMinutes: overrides.idleMinutes } : {}),
+        ...(overrides.timeoutSeconds !== undefined ? { timeoutSeconds: overrides.timeoutSeconds } : {}),
         // Any stored delegation, even one that can't be read: such a sandbox is never a person's.
         ...(sandbox.plugins.core?.delegation != null ? { delegated: delegationFrom(sandbox.plugins.core.delegation)?.delegator ?? "a delegator" } : {}),
       }
@@ -763,20 +1009,58 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const parts = yield* eachParallelRaw((p) => (p.sandbox ? () => p.sandbox!(wctx(p, sandbox, flags)) : undefined))
         // A volume is mounted where the plugin that asks for it says, and one place holds one volume.
         const mounts = new Map<string, { readonly plugin: string; readonly volume: VolumeMountSpec }>()
+        const registerVolume = (who: string, volume: VolumeMountSpec) => {
+          const refuse = (why: string) => fail(`profile ${profile.name}: ${who} ${why}`)
+          if (!provider.capabilities.has("volumes")) return refuse(`mounts a volume, which the ${provider.name} provider doesn't have ("volumes")`)
+          if (!VOLUME_NAME_RE.test(volume.name)) return refuse(`names a volume ${JSON.stringify(volume.name)}: a volume's name is letters, digits, dots, dashes and underscores (max 64)`)
+          let at: string
+          try {
+            at = validateMountPath(volume.mountPath, "volume mountPath")
+          } catch {
+            return refuse(`mounts volume ${volume.name} at ${JSON.stringify(volume.mountPath)}: a mount path is an absolute path in the sandbox, without blanks, colons or commas`)
+          }
+          const sub = volume.subPath
+          if (sub !== undefined) {
+            if (!provider.capabilities.has("volumes.subPath")) {
+              return refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}, which the ${provider.name} provider doesn't support ("volumes.subPath")`)
+            }
+            if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(sub) || sub.split("/").some((part) => part === "." || part === "..")) {
+              return refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}: a sub-path is a directory in the volume, like "users/ada"`)
+            }
+          }
+          const taken = mounts.get(at)
+          if (taken) {
+            return fail(`profile ${profile.name}: ${taken.plugin === who ? `${who} mounts two volumes` : `${taken.plugin} and ${who} both mount a volume`} at ${at} (${taken.volume.name} and ${volume.name}); give one of them another path`)
+          }
+          mounts.set(at, { plugin: who, volume: { ...volume, mountPath: at } })
+          return Effect.void
+        }
         for (const { plugin, value: part } of parts) {
           for (const volume of part.volumes ?? []) {
-            const refuse = (why: string) => fail(`profile ${profile.name}: the ${plugin.id} plugin ${why}`)
-            if (!provider.capabilities.has("volumes")) return yield* refuse(`mounts a volume, which the ${provider.name} provider doesn't have ("volumes")`)
-            if (!VOLUME_NAME_RE.test(volume.name)) return yield* refuse(`names a volume ${JSON.stringify(volume.name)}: a volume's name is letters, digits, dots, dashes and underscores (max 64)`)
-            const at = volume.mountPath.replace(/\/+$/, "")
-            if (!/^\/[^\s:,]+$/.test(at) || at.split("/").includes("..")) return yield* refuse(`mounts volume ${volume.name} at ${JSON.stringify(volume.mountPath)}: a mount path is an absolute path in the sandbox, without blanks, colons or commas`)
-            const sub = volume.subPath
-            if (sub !== undefined && (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(sub) || sub.split("/").some((part) => part === "." || part === ".."))) {
-              return yield* refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}: a sub-path is a directory in the volume, like "users/ada"`)
+            yield* registerVolume(`the ${plugin.id} plugin`, volume)
+          }
+        }
+        const rawSandboxVolumes = sandbox.plugins.core?.volumes
+        if (Array.isArray(rawSandboxVolumes)) {
+          for (const volume of rawSandboxVolumes as ReadonlyArray<VolumeMountSpec>) {
+            yield* registerVolume(`sandbox ${sandbox.name}`, volume)
+          }
+        }
+        const s3MountsList: S3MountSpec[] = []
+        const s3MountPaths = new Set<string>()
+        const rawS3Mounts = sandbox.plugins.core?.s3_mounts
+        if (Array.isArray(rawS3Mounts) && rawS3Mounts.length) {
+          if (!provider.capabilities.has("mounts.s3")) {
+            return yield* fail(`S3 mounts require a provider with capability "mounts.s3", which ${provider.name} lacks`)
+          }
+          for (const rawMount of rawS3Mounts as ReadonlyArray<S3MountSpec>) {
+            const norm = yield* Effect.try({ try: () => normalizeS3Mount(rawMount), catch: asSbx("s3-mount") })
+            yield* Effect.try({ try: () => checkS3Allow(norm, settings.s3Allow, served(), profile.name), catch: asSbx("s3-mount") })
+            if (mounts.has(norm.mountPath) || s3MountPaths.has(norm.mountPath)) {
+              return yield* fail(`sandbox ${sandbox.name}: duplicate mount path ${norm.mountPath}`)
             }
-            const taken = mounts.get(at)
-            if (taken) return yield* fail(`profile ${profile.name}: ${taken.plugin === plugin.id ? `the ${plugin.id} plugin mounts two volumes` : `the ${taken.plugin} plugin and the ${plugin.id} plugin both mount a volume`} at ${at} (${taken.volume.name} and ${volume.name}); give one of them another path`)
-            mounts.set(at, { plugin: plugin.id, volume: { ...volume, mountPath: at } })
+            s3MountPaths.add(norm.mountPath)
+            s3MountsList.push(norm)
           }
         }
         // Headers are added per host: one host takes one rule. Two plugins (or two servers of one)
@@ -830,10 +1114,43 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const { outbound: _unheld, ...open } = spec
           spec = open
         }
+        const egressOverride = egressOverrideOf(sandbox)
+        if (egressOverride) {
+          if (isLocked("egress.allow", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks egress.allow; per-sandbox egress overrides are not allowed`)
+          }
+          if (!provider.capabilities.has("egress.allowlist")) {
+            return yield* fail(`per-sandbox egress restrictions (--block-network / --egress-allow) require a provider with capability "egress.allowlist", which ${provider.name} lacks`)
+          }
+          if (egressOverride.blockNetwork === true) {
+            if (egressOverride.allow && egressOverride.allow.length > 0) {
+              return yield* fail(`sandbox ${sandbox.name} cannot combine block_network with non-empty egress allow list`)
+            }
+            spec = { ...spec, egress: [], outbound: { only: true, allow: [] } }
+          } else if (egressOverride.allow !== undefined) {
+            const normalized = yield* Effect.try({ try: () => normalizeEgressList(egressOverride.allow!), catch: asSbx("egress-allow") })
+            if (spec.outbound?.only) {
+              const allowedPool = [...spec.outbound.allow, ...spec.egress.map((r) => r.domain)]
+              for (const entry of normalized) {
+                if (!allowedPool.some((allowed) => outboundCovers(allowed, entry))) {
+                  return yield* fail(
+                    `cannot widen sandbox ${sandbox.name}'s egress to ${entry}: profile ${profile.name} restricts outbound destinations to ${spec.outbound.allow.join(", ") || "none"}`,
+                  )
+                }
+              }
+            }
+            spec = {
+              ...spec,
+              egress: spec.egress.filter((r) => normalized.some((entry) => outboundCovers(entry, r.domain))),
+              outbound: { only: true, allow: normalized },
+            }
+          }
+        }
         if (spec.outbound && !provider.capabilities.has("egress.allowlist")) {
           return yield* fail(`profile ${profile.name}: its sandboxes are held to a list of destinations ([egress] allow), which the ${provider.name} provider can't do ("egress.allowlist")`)
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
+        if (s3MountsList.length) spec = { ...spec, s3Mounts: s3MountsList }
         // A secret named for a person is, in a sandbox, its maker's own. One made for a delegator
         // is no person's: whatever name its owner has, no person's secret is loaded for it.
         const maker = account(sandbox.owner || me())
@@ -987,6 +1304,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_SYNC: notes(sandbox.name).get().sync === true ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
+          ...(sandbox.plugins.core?.no_snapshot === true ? { SBX_EPHEMERAL: "1" } : {}),
           ...(registry.editor ? { SBX_EDITOR_LABEL: registry.editor.label, SBX_EDITOR_COMMAND: registry.editor.command } : {}),
         }
         // What plugins registered for each other, for the steps that need it inside the sandbox.
@@ -1164,11 +1482,23 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return now ?? sandbox
         }
         if ("snapshot" in left) {
+          if (now.plugins.core?.ephemeral === true) {
+            yield* Effect.ignore(provider.deleteSnapshot(left.snapshot))
+            store.delete(sandbox.name)
+            clearBoot(sandbox.name)
+            say(`${sandbox.name} (ephemeral) stopped and was removed`)
+            return sandbox
+          }
           const older = keep(now, left.snapshot)
           stopped(sandbox.name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
           clearBoot(sandbox.name)
           yield* prune(sandbox.name, older)
           say(`${sandbox.name} went to sleep by itself (snapshot ${left.snapshot})`)
+        } else if (now.plugins.core?.ephemeral === true) {
+          store.delete(sandbox.name)
+          clearBoot(sandbox.name)
+          say(`${sandbox.name} (ephemeral) stopped and was removed`)
+          return sandbox
         } else {
           const why = left.none ? ` (${left.none})` : ""
           say(`${sandbox.name}: its instance stopped without leaving a snapshot${why}; ${now.snapshotId ? "the last one is what it wakes from" : "there is none to wake from"}`)
@@ -1333,6 +1663,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   if (options.memoryMiB !== undefined) {
                     yield* Effect.try({ try: () => parseMemoryMiB(options.memoryMiB!), catch: asSbx("memory") })
                   }
+                  if (options.ttlSeconds !== undefined && (!Number.isFinite(options.ttlSeconds) || options.ttlSeconds <= 0)) {
+                    return yield* fail(`--ttl must be a positive duration, not ${JSON.stringify(options.ttlSeconds)}`)
+                  }
                   if (options.reserveKey !== undefined) {
                     yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
                   }
@@ -1457,6 +1790,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 }
               }
             }
+        const remoteImageId =
+          options.image === undefined
+            ? undefined
+            : typeof options.image === "string"
+              ? options.image
+              : yield* buildCustomImage(options.image).pipe(Effect.map((b) => b.imageId))
         const { exit, result } = yield* ask(
           [
             "up", name,
@@ -1468,6 +1807,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.reserveKey !== undefined ? ["--reserve-key", options.reserveKey] : []),
             ...(options.cpu !== undefined ? ["--cpu", String(options.cpu)] : []),
             ...(options.memoryMiB !== undefined ? ["--memory", String(options.memoryMiB)] : []),
+            ...(options.gpu !== undefined ? ["--gpu", options.gpu] : []),
+            ...(options.timeoutSeconds !== undefined ? ["--timeout", `${Math.ceil(options.timeoutSeconds)}s`] : []),
+            ...(options.idleMinutes !== undefined ? ["--idle-minutes", String(options.idleMinutes)] : []),
+            ...(options.workdir !== undefined ? ["--workdir", options.workdir] : []),
+            ...(remoteImageId !== undefined ? ["--image-id", remoteImageId] : []),
+            ...(options.volumes ?? []).flatMap((vol) => [
+              "--volume",
+              `${vol.name}:${vol.mountPath}${vol.readOnly ? ":ro" : ""}${vol.subPath ? `:subPath=${vol.subPath}` : ""}`,
+            ]),
+            ...(options.s3Mounts ?? []).flatMap((m) => [
+              "--s3-mount",
+              `s3://${m.bucket}${m.key ?? m.prefix ? `/${m.key ?? m.prefix}` : ""}:${m.mountPath}${m.readOnly ? ":ro" : ":rw"}${m.format ? `:format=${m.format}` : ""}${m.secret ? `:secret=${m.secret}` : ""}`,
+            ]),
+            ...(options.blockNetwork ? ["--block-network"] : []),
+            ...(options.egressAllow ?? []).flatMap((e) => ["--egress-allow", e]),
+            ...(options.ephemeral ? ["--ephemeral"] : []),
+            ...(options.noSnapshot ? ["--no-snapshot"] : []),
+            ...(options.ttlSeconds !== undefined ? ["--ttl", `${Math.ceil(options.ttlSeconds)}s`] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
             ...(options.waitSetup ? ["--wait-setup"] : []),
             ...(options.start === false ? ["--no-start"] : []),
@@ -1556,6 +1913,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (options.reserveKey !== undefined && !provider.supportsReserveKey) {
           return yield* fail(`--reserve-key is only supported on providers that hold room ahead of time (nitro), not ${provider.name}`)
         }
+        const validatedOverrides = yield* validateSandboxOverrides({
+          timeoutSeconds: options.timeoutSeconds,
+          idleMinutes: options.idleMinutes,
+          workdir: options.workdir,
+          blockNetwork: options.blockNetwork,
+          egressAllow: options.egressAllow,
+          gpu: options.gpu,
+        })
         let resolvedStartSpec: ImageSpec | undefined
         const memoizedStartSpec = () =>
           resolvedStartSpec !== undefined
@@ -1570,17 +1935,67 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const part = takesPart(options.scratch?.plugin ?? null)
           yield* eachParallel((p) => (part(p) && p.preflight ? lift(p.id, () => p.preflight!(pctx)) : undefined))
           // And if what it would start from can't be used (an image built ahead on another base).
-          if (!options.scratch && !options.snapshot) yield* memoizedStartSpec()
-          sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: options.owner ?? me(), kind: options.kind ?? "dev" })
+          if (!options.scratch && !options.snapshot && options.image === undefined) yield* memoizedStartSpec()
+          if (options.image !== undefined && !canPrebuild) return yield* noImages()
+          if (options.s3Mounts?.length && !provider.capabilities.has("mounts.s3")) {
+            return yield* fail(`S3 mounts require a provider with capability "mounts.s3", which ${provider.name} lacks`)
+          }
+          for (const m of options.s3Mounts ?? []) {
+            const norm = yield* Effect.try({ try: () => normalizeS3Mount(m), catch: asSbx("s3-mount") })
+            yield* Effect.try({ try: () => checkS3Allow(norm, settings.s3Allow, served(), profile.name), catch: asSbx("s3-mount") })
+          }
           const initialOverride: ResourceOverride | null =
-            options.cpu !== undefined || options.memoryMiB !== undefined
-              ? { ...(options.cpu !== undefined ? { cpu: options.cpu } : {}), ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}) }
+            options.cpu !== undefined || options.memoryMiB !== undefined || validatedOverrides.gpuOverride !== undefined
+              ? {
+                  ...(options.cpu !== undefined ? { cpu: options.cpu } : {}),
+                  ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}),
+                  ...(validatedOverrides.gpuOverride !== undefined ? { gpu: validatedOverrides.gpuOverride } : {}),
+                }
               : null
-          const initialRes = { cpu: initialOverride?.cpu ?? settings.cpu, memoryMiB: initialOverride?.memoryMiB ?? settings.memoryMiB }
+          const initialGpuParsed =
+            initialOverride?.gpu === null
+              ? null
+              : initialOverride?.gpu !== undefined
+                ? parseGpu(initialOverride.gpu)
+                : defaultGpuSpec
+          const initialRes: SandboxResources = {
+            cpu: initialOverride?.cpu ?? settings.cpu,
+            memoryMiB: initialOverride?.memoryMiB ?? settings.memoryMiB,
+            ...(initialGpuParsed ? { gpu: initialGpuParsed.gpu, gpuCount: initialGpuParsed.gpuCount } : {}),
+          }
+          yield* ensureGpuCapability(initialRes)
+          sandbox = store.create(
+            name,
+            profile.name,
+            repo,
+            options.branch ?? null,
+            validatedOverrides.workdir ?? `/work/${repoDirname(repo)}`,
+            { owner: options.owner ?? me(), kind: options.kind ?? "dev" },
+          )
+          const wantEphemeral = options.ephemeral === true
+          const wantNoSnapshot = options.noSnapshot ?? wantEphemeral
+          const expiresAt = options.ttlSeconds !== undefined ? Math.floor(Date.now() / 1000) + Math.ceil(options.ttlSeconds) : undefined
+          const overridesPatch = {
+            ...(validatedOverrides.timeoutSeconds !== undefined ? { timeout_seconds: validatedOverrides.timeoutSeconds } : {}),
+            ...(validatedOverrides.idleMinutes !== undefined ? { idle_minutes: validatedOverrides.idleMinutes } : {}),
+          }
+          const egressPatch =
+            validatedOverrides.blockNetwork === true
+              ? { block_network: true }
+              : validatedOverrides.egressAllow !== undefined
+                ? { block_network: false, allow: [...validatedOverrides.egressAllow] }
+                : undefined
           notes(name).set({
             provider: provider.name,
             ...(initialOverride ? { size: toCoreSize(initialOverride) } : {}),
-            resources: { cpu: initialRes.cpu, memory_mb: initialRes.memoryMiB },
+            resources: toCoreResources(initialRes),
+            ...(Object.keys(overridesPatch).length ? { overrides: overridesPatch } : {}),
+            ...(egressPatch ? { egress: egressPatch } : {}),
+            ...(options.volumes?.length ? { volumes: [...options.volumes] } : {}),
+            ...(options.s3Mounts?.length ? { s3_mounts: options.s3Mounts.map((m) => normalizeS3Mount(m)) } : {}),
+            ...(wantEphemeral ? { ephemeral: true } : {}),
+            ...(wantNoSnapshot ? { no_snapshot: true } : {}),
+            ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
             ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
             ...(options.clone ? { clone: options.clone } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
@@ -1628,13 +2043,32 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           already = null
         }
         if (already) {
-          if (options.cpu !== undefined || options.memoryMiB !== undefined) {
-            const cur = runningResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
+          if (validatedOverrides.workdir !== undefined && validatedOverrides.workdir !== sandbox.workdir) {
+            return yield* fail(`${name} already uses workdir ${sandbox.workdir}; workdir is set when a sandbox is created`)
+          }
+          const curOverrides = overridesOf(sandbox)
+          if (validatedOverrides.timeoutSeconds !== undefined && validatedOverrides.timeoutSeconds !== curOverrides.timeoutSeconds) {
+            return yield* fail(`${name} is already awake: sleep and wake it to change --timeout`)
+          }
+          if (validatedOverrides.idleMinutes !== undefined && validatedOverrides.idleMinutes !== curOverrides.idleMinutes) {
+            return yield* fail(`${name} is already awake: sleep and wake it to change --idle-minutes`)
+          }
+          const curEgress = egressOverrideOf(sandbox)
+          if (
+            (validatedOverrides.blockNetwork === true && curEgress?.blockNetwork !== true) ||
+            (validatedOverrides.egressAllow !== undefined &&
+              JSON.stringify(curEgress?.allow ?? null) !== JSON.stringify(validatedOverrides.egressAllow))
+          ) {
+            return yield* fail(`${name} is already awake: sleep and wake it to change egress restrictions`)
+          }
+          if (options.cpu !== undefined || options.memoryMiB !== undefined || validatedOverrides.gpuOverride !== undefined) {
+            const cur = runningResourcesOf(sandbox, defaultResources())
             const wantCpu = options.cpu ?? cur.cpu
             const wantMem = options.memoryMiB ?? cur.memoryMiB
-            if (wantCpu !== cur.cpu || wantMem !== cur.memoryMiB) {
+            const wantGpu = validatedOverrides.gpuOverride === null ? undefined : (validatedOverrides.gpuOverride ?? formatGpu(cur))
+            if (wantCpu !== cur.cpu || wantMem !== cur.memoryMiB || wantGpu !== formatGpu(cur)) {
               return yield* fail(
-                `${name} is already awake at ${cur.cpu} CPU / ${cur.memoryMiB} MiB: run \`sbx resize ${name}${options.cpu !== undefined ? ` --cpu ${options.cpu}` : ""}${options.memoryMiB !== undefined ? ` --memory ${options.memoryMiB}` : ""}\` to resize it`,
+                `${name} is already awake at ${cur.cpu} CPU / ${cur.memoryMiB} MiB${cur.gpu ? ` / ${formatGpu(cur)}` : ""}: run \`sbx resize ${name}${options.cpu !== undefined ? ` --cpu ${options.cpu}` : ""}${options.memoryMiB !== undefined ? ` --memory ${options.memoryMiB}` : ""}${options.gpu !== undefined ? ` --gpu ${options.gpu}` : ""}\` to resize it`,
               )
             }
           }
@@ -1652,15 +2086,56 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (sandbox.status === "awake") {
           sandbox = yield* settle(sandbox, 600).pipe(Effect.mapError((e) => fail(`${name}'s instance stopped and the snapshot it left isn't there yet (${e.message}); try again shortly`)))
         }
-        if (options.cpu !== undefined || options.memoryMiB !== undefined) {
-          const prevSize = resourceOverrideOf(sandbox)
-          const nextSize: ResourceOverride = {
-            ...(options.cpu !== undefined ? { cpu: options.cpu } : prevSize?.cpu !== undefined ? { cpu: prevSize.cpu } : {}),
-            ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : prevSize?.memoryMiB !== undefined ? { memoryMiB: prevSize.memoryMiB } : {}),
+        if (!createdLocally && validatedOverrides.workdir !== undefined && validatedOverrides.workdir !== sandbox.workdir) {
+          return yield* fail(`${name} already uses workdir ${sandbox.workdir}; workdir is set when a sandbox is created`)
+        }
+        if (!createdLocally) {
+          const coreUpdates: Record<string, unknown> = {}
+          if (options.cpu !== undefined || options.memoryMiB !== undefined || validatedOverrides.gpuOverride !== undefined) {
+            const prevSize = resourceOverrideOf(sandbox)
+            const nextSize: ResourceOverride = {
+              ...(options.cpu !== undefined ? { cpu: options.cpu } : prevSize?.cpu !== undefined ? { cpu: prevSize.cpu } : {}),
+              ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : prevSize?.memoryMiB !== undefined ? { memoryMiB: prevSize.memoryMiB } : {}),
+              ...(validatedOverrides.gpuOverride !== undefined ? { gpu: validatedOverrides.gpuOverride } : prevSize?.gpu !== undefined ? { gpu: prevSize.gpu } : {}),
+            }
+            const gpuParsed =
+              nextSize.gpu === null ? null : nextSize.gpu !== undefined ? parseGpu(nextSize.gpu) : defaultGpuSpec
+            const nextRes: SandboxResources = {
+              cpu: nextSize.cpu ?? settings.cpu,
+              memoryMiB: nextSize.memoryMiB ?? settings.memoryMiB,
+              ...(gpuParsed ? { gpu: gpuParsed.gpu, gpuCount: gpuParsed.gpuCount } : {}),
+            }
+            yield* ensureGpuCapability(nextRes)
+            coreUpdates.size = toCoreSize(nextSize)
+            coreUpdates.resources = toCoreResources(nextRes)
           }
-          const nextRes = { cpu: nextSize.cpu ?? settings.cpu, memoryMiB: nextSize.memoryMiB ?? settings.memoryMiB }
-          notes(name).set({ size: toCoreSize(nextSize), resources: { cpu: nextRes.cpu, memory_mb: nextRes.memoryMiB } })
-          sandbox = store.get(name)!
+          if (validatedOverrides.timeoutSeconds !== undefined || validatedOverrides.idleMinutes !== undefined) {
+            const prev = overridesOf(sandbox)
+            coreUpdates.overrides = {
+              ...(validatedOverrides.timeoutSeconds !== undefined ? { timeout_seconds: validatedOverrides.timeoutSeconds } : prev.timeoutSeconds !== undefined ? { timeout_seconds: prev.timeoutSeconds } : {}),
+              ...(validatedOverrides.idleMinutes !== undefined ? { idle_minutes: validatedOverrides.idleMinutes } : prev.idleMinutes !== undefined ? { idle_minutes: prev.idleMinutes } : {}),
+            }
+          }
+          if (validatedOverrides.blockNetwork === true) {
+            coreUpdates.egress = { block_network: true }
+          } else if (validatedOverrides.egressAllow !== undefined) {
+            coreUpdates.egress = { block_network: false, allow: [...validatedOverrides.egressAllow] }
+          }
+          if (options.volumes?.length) coreUpdates.volumes = [...options.volumes]
+          if (options.s3Mounts?.length) {
+            if (!provider.capabilities.has("mounts.s3")) {
+              return yield* fail(`S3 mounts require a provider with capability "mounts.s3", which ${provider.name} lacks`)
+            }
+            const normalized = options.s3Mounts.map((m) => normalizeS3Mount(m))
+            for (const m of normalized) {
+              yield* Effect.try({ try: () => checkS3Allow(m, settings.s3Allow, served(), profile.name), catch: asSbx("s3-mount") })
+            }
+            coreUpdates.s3_mounts = normalized
+          }
+          if (Object.keys(coreUpdates).length) {
+            notes(name).set(coreUpdates)
+            sandbox = store.get(name)!
+          }
         }
 
         const t0 = Date.now()
@@ -1678,7 +2153,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           skipStart: options.start === false,
           ...(options.requestContext ? { requestContext: options.requestContext } : {}),
         }
-        const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* memoizedStartSpec()))
+        const explicitImageFrom: Effect.Effect<ImageSpec | undefined, SbxError> = !firstBoot
+          ? Effect.succeed(undefined)
+          : options.scratch?.image
+            ? Effect.succeed(options.scratch.image)
+            : typeof options.image === "string"
+              ? canPrebuild
+                ? Effect.succeed({ ...imageSpec(), prebuilt: options.image, steps: [] })
+                : Effect.fail(noImages())
+              : options.image
+                ? buildCustomImage(options.image).pipe(Effect.map((built) => ({ ...imageSpec(), prebuilt: built.imageId, steps: [] })))
+                : memoizedStartSpec()
+        const from = yield* explicitImageFrom
         const spec = yield* sandboxSpec(sandbox, flags)
         const bootId = randomBytes(6).toString("hex")
         // With the one store of sandbox secrets, the boot its edge's token is for is the sandbox's
@@ -1702,7 +2188,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Pipeline guestBundle assembly (e.g. Tailscale key minting, lazyvim tar) concurrently with
         // provider.create(), which only needs `spec`. Clean up any created instance + brand-new store
         // entry if guestBundle fails or the fiber is interrupted before boot begins.
-        const res = effectiveResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
+        const res = effectiveResourcesOf(sandbox, defaultResources())
+        yield* ensureGpuCapability(res)
+        const gpuSpec = formatGpu(res)
         const bundleDeferred = yield* Deferred.make<GuestBundle, SbxError>()
         let compactPayload: string | undefined
         let createdInstance: ProviderInstance | undefined
@@ -1723,7 +2211,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               spec,
               cpu: res.cpu,
               memoryMiB: res.memoryMiB,
-              timeoutSeconds: Math.round(settings.timeoutHours * 3600),
+              ...(gpuSpec ? { gpu: gpuSpec } : {}),
+              timeoutSeconds: (() => {
+                const ov = overridesOf(sandbox)
+                const baseSec = ov.timeoutSeconds ?? Math.round(settings.timeoutHours * 3600)
+                const exp = sandbox.plugins.core?.expires_at
+                if (typeof exp === "number" && exp > 0) {
+                  const remaining = Math.ceil(exp - Date.now() / 1000)
+                  if (remaining <= 0) {
+                    throw fail(`sandbox ${name} TTL has expired; remove it with \`sbx rm ${name}\``)
+                  }
+                  return Math.min(baseSec, remaining)
+                }
+                return options.ttlSeconds !== undefined ? Math.min(baseSec, Math.ceil(options.ttlSeconds)) : baseSec
+              })(),
+              ...(sandbox.plugins.core?.no_snapshot === true ? { noSnapshot: true } : {}),
+              ...(sandbox.plugins.core?.ephemeral === true ? { ephemeral: true } : {}),
               ...(settings.region ? { region: settings.region } : {}),
               ...(options.reserveKey ? { reserveKey: options.reserveKey } : {}),
               ...(options.prepared ? { prepared: options.prepared } : {}),
@@ -1753,7 +2256,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const wokeAt = Date.now() / 1000
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt })
         notes(name).set({
-          resources: { cpu: res.cpu, memory_mb: res.memoryMiB },
+          resources: toCoreResources(res),
           boot: { id: instance.id, at: wokeAt, ...(options.unattended ? { unattended: true } : {}) },
         })
         if (options.unattended) yield* sharing.flush(name)
@@ -2065,6 +2568,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const sleeping = (name: string, reason: string) =>
       Effect.gen(function* () {
         const sandbox = yield* need(name)
+        if (sandbox.plugins.core?.no_snapshot === true) {
+          return yield* fail(`${name} was created with --no-snapshot / --ephemeral and cannot be slept; use \`sbx rm ${name}\` instead`)
+        }
         const instance = yield* running(sandbox)
         if (!instance) {
           if (sandbox.status === "awake") yield* settle(sandbox, 120)
@@ -2625,17 +3131,29 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             )
             .pipe(Effect.map((v) => v!))
 
-    /** Change a sandbox's CPU/memory: stages compute while awake, then snapshots, sleeps, and wakes in the new sandbox. */
+    /** Change a sandbox's CPU/memory/GPU: stages compute while awake, then snapshots, sleeps, and wakes in the new sandbox. */
     const resize = (name: string, options: ResizeOptions = {}): Effect.Effect<ResizeResult, SbxError> =>
       Effect.gen(function* () {
-        if (options.reset && (options.cpu !== undefined || options.memoryMiB !== undefined)) {
-          return yield* fail(`--reset returns ${name} to its profile's default size; leave out --cpu and --memory with it`)
+        if (options.reset && (options.cpu !== undefined || options.memoryMiB !== undefined || options.gpu !== undefined)) {
+          return yield* fail(`--reset returns ${name} to its profile's default size; leave out --cpu, --memory, and --gpu with it`)
         }
-        if (!options.reset && options.cpu === undefined && options.memoryMiB === undefined) {
-          return yield* fail(`give --cpu, --memory, or --reset to change ${name}'s size`)
+        if (!options.reset && options.cpu === undefined && options.memoryMiB === undefined && options.gpu === undefined) {
+          return yield* fail(`give --cpu, --memory, --gpu, or --reset to change ${name}'s size`)
         }
         const parsedCpu = options.cpu !== undefined ? yield* Effect.try({ try: () => parseCpu(options.cpu!), catch: asSbx("cpu") }) : undefined
         const parsedMem = options.memoryMiB !== undefined ? yield* Effect.try({ try: () => parseMemoryMiB(options.memoryMiB!), catch: asSbx("memory") }) : undefined
+        if (options.gpu !== undefined && isLocked("sandbox.gpu", lockedRules)) {
+          return yield* fail(`profile ${profile.name} locks sandbox.gpu; resizing GPU is not allowed`)
+        }
+        const parsedGpuOpt = options.gpu !== undefined ? yield* Effect.try({ try: () => parseGpu(options.gpu!), catch: asSbx("gpu") }) : undefined
+        const gpuOverride: string | null | undefined =
+          options.gpu !== undefined ? (parsedGpuOpt ? formatGpu(parsedGpuOpt)! : null) : undefined
+        if (gpuOverride && !provider.capabilities.has("gpu")) {
+          const hasModal = providersOf(profile).some((p) => p.name === "modal")
+          return yield* fail(
+            `the ${provider.name} provider does not support GPUs (${gpuOverride})${hasModal ? "; try --provider modal" : ""}`,
+          )
+        }
         const callerRaw = envOf("SBX_SANDBOX_CALLER")
         if (callerRaw) {
           if (settings.selfResize !== true) {
@@ -2680,6 +3198,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               ...(options.reset ? ["--reset"] : []),
               ...(parsedCpu !== undefined ? ["--cpu", String(parsedCpu)] : []),
               ...(parsedMem !== undefined ? ["--memory", String(parsedMem)] : []),
+              ...(options.gpu !== undefined ? ["--gpu", options.gpu] : []),
               ...(options.wake === false ? ["--no-wake"] : []),
               ...(options.waitSetup ? ["--wait-setup"] : []),
               "--no-open",
@@ -2719,24 +3238,37 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 sandbox = yield* need(name)
                 instance = null
               }
-              const defaults: SandboxResources = { cpu: settings.cpu, memoryMiB: settings.memoryMiB }
+              const defaults = defaultResources()
               const prevOverride = resourceOverrideOf(sandbox)
               const nextOverride: ResourceOverride | null = options.reset
                 ? null
                 : {
                     ...(parsedCpu !== undefined ? { cpu: parsedCpu } : prevOverride?.cpu !== undefined ? { cpu: prevOverride.cpu } : {}),
                     ...(parsedMem !== undefined ? { memoryMiB: parsedMem } : prevOverride?.memoryMiB !== undefined ? { memoryMiB: prevOverride.memoryMiB } : {}),
+                    ...(gpuOverride !== undefined ? { gpu: gpuOverride } : prevOverride?.gpu !== undefined ? { gpu: prevOverride.gpu } : {}),
                   }
+              const targetGpuParsed =
+                nextOverride?.gpu === null
+                  ? null
+                  : nextOverride?.gpu !== undefined
+                    ? parseGpu(nextOverride.gpu)
+                    : defaultGpuSpec
               const target: SandboxResources = {
                 cpu: nextOverride?.cpu ?? defaults.cpu,
                 memoryMiB: nextOverride?.memoryMiB ?? defaults.memoryMiB,
+                ...(targetGpuParsed ? { gpu: targetGpuParsed.gpu, gpuCount: targetGpuParsed.gpuCount } : {}),
               }
+              yield* ensureGpuCapability(target)
               const before: SandboxResources = instance ? runningResourcesOf(sandbox, defaults) : effectiveResourcesOf(sandbox, defaults)
-              const changed = before.cpu !== target.cpu || before.memoryMiB !== target.memoryMiB
+              const changed =
+                before.cpu !== target.cpu ||
+                before.memoryMiB !== target.memoryMiB ||
+                before.gpu !== target.gpu ||
+                (before.gpuCount ?? 0) !== (target.gpuCount ?? 0)
               const persistSize = () => {
                 notes(name).set({
                   size: toCoreSize(nextOverride),
-                  resources: { cpu: target.cpu, memory_mb: target.memoryMiB },
+                  resources: toCoreResources(target),
                 })
               }
 
@@ -2811,6 +3343,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               const wakeFlags = { firstBoot: false, planning: false, unattended: false, skipStart: true }
               const spec = yield* sandboxSpec(sandbox, wakeFlags)
               yield* sharing.holding(name)
+              const targetGpu = formatGpu(target)
               const prepared = provider.prepare
                 ? yield* provider.prepare(
                     {
@@ -2820,7 +3353,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                       spec,
                       cpu: target.cpu,
                       memoryMiB: target.memoryMiB,
-                      timeoutSeconds: Math.round(settings.timeoutHours * 3600),
+                      timeoutSeconds: overridesOf(sandbox).timeoutSeconds ?? Math.round(settings.timeoutHours * 3600),
+                      ...(targetGpu ? { gpu: targetGpu } : {}),
                       ...(settings.region ? { region: settings.region } : {}),
                     },
                     { announceBuild: say },
@@ -2948,12 +3482,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         const denied = sandboxCallerCanManage(name)
         if (denied) return yield* fail(denied)
+        const env = yield* Effect.try({ try: () => validateExecEnv(options.env), catch: asSbx("env") })
+        const user = yield* Effect.try({ try: () => validateExecUser(options.user), catch: asSbx("user") })
         const sandbox = yield* need(name)
         const full = options.cwd !== undefined ? `cd ${sq(options.cwd)} || exit $?\n${command}` : command
         let streamed = false
         const execOpts = {
           timeoutSeconds: options.timeoutSeconds ?? 600,
           ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(user !== undefined ? { user } : {}),
           ...(options.onStdout
             ? {
                 onStdout: (chunk: string) => {
@@ -3020,6 +3558,128 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
      * still being written stays awake until the next look.
      */
+    const openFileWrite = (name: string, filePath: string, options: FileWriteOptions = {}): Effect.Effect<FileWriteStream, SbxError> =>
+      Effect.gen(function* () {
+        const denied = sandboxCallerCanManage(name)
+        if (denied) return yield* fail(denied)
+        const user = yield* Effect.try({ try: () => validateExecUser(options.user), catch: asSbx("user") })
+        if (options.mode !== undefined && !/^[0-7]{3,4}$/.test(options.mode)) {
+          return yield* fail(`mode must be octal like "644" or "0755", not ${JSON.stringify(options.mode)}`)
+        }
+        const sandbox = yield* need(name)
+        const inst = yield* needAwake(sandbox)
+        if (inst.openFileWrite) {
+          const native = yield* inst.openFileWrite(filePath, { ...options, ...(user ? { user } : {}) }).pipe(
+            Effect.catch((err) => (err.message.includes("does not support streaming /v1/files") ? Effect.succeed(null) : Effect.fail(err))),
+          )
+          if (native) return native
+        }
+        // Bounded-memory fallback via chunked temp-file append + atomic rename.
+        const mkdir = options.mkdir ?? true
+        const tmp = `${filePath}.sbx-tmp-${randomBytes(6).toString("hex")}`
+        const timeoutSeconds = options.timeoutSeconds ?? 120
+        const initScript = `p=${sq(filePath)}; t=${sq(tmp)}; ${mkdir ? `mkdir -p "$(dirname "$p")" && ` : ""}: > "$t"`
+        const initRes = yield* inst.exec(initScript, { timeoutSeconds, ...(user ? { user } : {}) })
+        if (initRes.code !== 0) return yield* fail(`opening ${filePath} in ${name}: ${(initRes.stderr || initRes.stdout).trim() || `exit ${initRes.code}`}`)
+        let size = 0
+        let closed = false
+        return {
+          write: async (chunk: Uint8Array) => {
+            if (closed) throw fail("file write stream is closed")
+            size += chunk.byteLength
+            const maxChunk = 192 * 1024
+            for (let off = 0; off < chunk.byteLength; off += maxChunk) {
+              const b64 = Buffer.from(chunk.subarray(off, Math.min(off + maxChunk, chunk.byteLength))).toString("base64")
+              const r = await Effect.runPromise(inst.exec(`base64 -d >> ${sq(tmp)}`, { stdin: b64, timeoutSeconds, ...(user ? { user } : {}) }))
+              if (r.code !== 0) throw fail(`writing ${filePath} in ${name}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`)
+            }
+          },
+          close: async () => {
+            if (closed) return { size }
+            closed = true
+            const chmodStep = options.mode ? `chmod ${options.mode} ${sq(tmp)} && ` : ""
+            const r = await Effect.runPromise(inst.exec(`${chmodStep}mv -f ${sq(tmp)} ${sq(filePath)}`, { timeoutSeconds, ...(user ? { user } : {}) }))
+            if (r.code !== 0) {
+              await Effect.runPromise(inst.exec(`rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) })).catch(() => {})
+              throw fail(`committing ${filePath} in ${name}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`)
+            }
+            return { size }
+          },
+          abort: async () => {
+            if (closed) return
+            closed = true
+            await Effect.runPromise(inst.exec(`rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) })).catch(() => {})
+          },
+        }
+      })
+
+    const readFileStream = (name: string, filePath: string, options: FileReadStreamOptions = {}): Effect.Effect<ReadableStream<Uint8Array>, SbxError> =>
+      Effect.gen(function* () {
+        const denied = sandboxCallerCanManage(name)
+        if (denied) return yield* fail(denied)
+        const user = yield* Effect.try({ try: () => validateExecUser(options.user), catch: asSbx("user") })
+        const sandbox = yield* need(name)
+        const inst = yield* needAwake(sandbox)
+        if (inst.readFileStream) {
+          const native = yield* inst.readFileStream(filePath, { ...options, ...(user ? { user } : {}) }).pipe(
+            Effect.catch((err) => (err.message.includes("does not support streaming /v1/files") ? Effect.succeed(null) : Effect.fail(err))),
+          )
+          if (native) return native
+        }
+        const timeoutSeconds = options.timeoutSeconds ?? 120
+        const statCmd = `p=${sq(filePath)}; if [ -d "$p" ]; then exit 67; fi; if [ ! -e "$p" ]; then exit 66; fi`
+        const statRes = yield* inst.exec(statCmd, { timeoutSeconds, ...(user ? { user } : {}) })
+        if (statRes.code === 66) return yield* fail(`no such file in ${name}: ${filePath}`)
+        if (statRes.code === 67) return yield* fail(`path in ${name} is a directory: ${filePath}`)
+        if (statRes.code !== 0) return yield* fail(`reading ${filePath} in ${name}: ${(statRes.stderr || statRes.stdout).trim() || `exit ${statRes.code}`}`)
+        const blockBytes = 256 * 1024
+        let offset = 0
+        let done = false
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (done) {
+              controller.close()
+              return
+            }
+            const cmd = `set -o pipefail; dd if=${sq(filePath)} iflag=skip_bytes,count_bytes,fullblock bs=${blockBytes} skip=${offset} count=${blockBytes} 2>/dev/null | base64 | tr -d '\\n'`
+            try {
+              const r = await Effect.runPromise(inst.exec(cmd, { timeoutSeconds, ...(user ? { user } : {}) }))
+              if (r.code !== 0) {
+                done = true
+                controller.error(fail(`reading ${filePath} in ${name}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`))
+                return
+              }
+              const b64 = r.stdout.replace(/\s+/g, "")
+              if (!b64) {
+                done = true
+                controller.close()
+                return
+              }
+              const buf = new Uint8Array(Buffer.from(b64, "base64"))
+              if (buf.byteLength === 0) {
+                done = true
+                controller.close()
+                return
+              }
+              offset += buf.byteLength
+              controller.enqueue(buf)
+              if (buf.byteLength < blockBytes) {
+                done = true
+                controller.close()
+              }
+            } catch (err) {
+              done = true
+              controller.error(err)
+            }
+          },
+        })
+      })
+
+    const isExpired = (sandbox: Sandbox, nowSec: number): boolean => {
+      const exp = sandbox.plugins.core?.expires_at
+      return typeof exp === "number" && Number.isFinite(exp) && exp > 0 && exp <= nowSec
+    }
+
     const check = Effect.gen(function* () {
       // Through a control plane, looking is the control plane's: this machine takes what it found.
       // One that can't be asked (nobody signed in here, say) fails the check: what this machine
@@ -3027,6 +3687,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       if (mirror) return yield* mirror.checked
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
+      const nowSec = Date.now() / 1000
+      const expired = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && isExpired(s, nowSec))
+      if (expired.length) {
+        yield* Effect.forEach(
+          expired,
+          (s) =>
+            rm(s.name, { force: true }).pipe(
+              Effect.tap(() => Effect.sync(() => say(`${s.name}: TTL expired; removed`))),
+              Effect.catch((e) => Effect.sync(() => say(`${s.name}: TTL expiry cleanup failed: ${e.message}`))),
+            ),
+          { concurrency: 4, discard: true },
+        )
+      }
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
       if (!awake.length) return
       const liveIds = provider.listRunning ? yield* provider.listRunning.pipe(Effect.catch(() => Effect.succeed(null))) : null
@@ -3062,7 +3735,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         let verdict: Verdict | null = null
         for (const line of out.code === 0 ? out.stdout.split("\n") : []) {
           const [source, value, seconds, from, idle] = line.trim().split(/\s+/)
-          if (source === "verdict:") verdict = { state: value as Verdict["state"], seconds: Number(seconds), source: from ?? "-", idleSeconds: Number.isFinite(Number(idle)) && idle !== undefined ? Number(idle) : Math.round(settings.idleMinutes * 60) }
+          if (source === "verdict:") verdict = { state: value as Verdict["state"], seconds: Number(seconds), source: from ?? "-", idleSeconds: Number.isFinite(Number(idle)) && idle !== undefined ? Number(idle) : Math.round((overridesOf(sandbox).idleMinutes ?? settings.idleMinutes) * 60) }
           else if (source && value === "busy") sources.push({ name: source, use: "busy" })
           else if (source && /^\d+$/.test(value ?? "")) sources.push({ name: source, use: new Date(Number(value) * 1000) })
         }
@@ -3081,26 +3754,68 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const bad = (options.repos ?? []).find((r) => !isRepoSpec(r))
         if (bad !== undefined) return yield* fail(`a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify(bad)}`)
         if (options.clone !== undefined && !isGitCloneMode(options.clone)) return yield* fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(options.clone)}`)
+        const validatedOverrides = yield* validateSandboxOverrides({
+          timeoutSeconds: options.timeoutSeconds,
+          idleMinutes: options.idleMinutes,
+          workdir: options.workdir,
+          blockNetwork: options.blockNetwork,
+          egressAllow: options.egressAllow,
+          gpu: options.gpu,
+        })
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
         const found = store.get(name)
         if (found && !visible(found)) return yield* hiddenFrom(name, found)
         const given: Sandbox = found ?? {
-          name, profile: profile.name, repo, branch: null, workdir: `/work/${repoDirname(repo)}`, status: "new",
+          name, profile: profile.name, repo, branch: null, workdir: validatedOverrides.workdir ?? `/work/${repoDirname(repo)}`, status: "new",
           instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
           kind: "dev", owner: me(), rev: 0,
         }
         // The repos it would have: the ones it was given before, and these.
         const repos = uniqueRepos([...reposOf(given), ...(options.repos ?? [])])
-        const corePatch = { ...(repos.length ? { repos } : {}), ...(options.clone ? { clone: options.clone } : {}) }
+        const prevSize = resourceOverrideOf(given)
+        const nextSize: ResourceOverride | null =
+          validatedOverrides.gpuOverride !== undefined
+            ? { ...(prevSize ?? {}), gpu: validatedOverrides.gpuOverride }
+            : prevSize
+        const prevOverrides = overridesOf(given)
+        const nextOverrides = {
+          ...(validatedOverrides.timeoutSeconds !== undefined ? { timeout_seconds: validatedOverrides.timeoutSeconds } : prevOverrides.timeoutSeconds !== undefined ? { timeout_seconds: prevOverrides.timeoutSeconds } : {}),
+          ...(validatedOverrides.idleMinutes !== undefined ? { idle_minutes: validatedOverrides.idleMinutes } : prevOverrides.idleMinutes !== undefined ? { idle_minutes: prevOverrides.idleMinutes } : {}),
+        }
+        const nextEgress =
+          validatedOverrides.blockNetwork === true
+            ? { block_network: true }
+            : validatedOverrides.egressAllow !== undefined
+              ? { block_network: false, allow: [...validatedOverrides.egressAllow] }
+              : undefined
+        const corePatch = {
+          ...(repos.length ? { repos } : {}),
+          ...(options.clone ? { clone: options.clone } : {}),
+          ...(nextSize && validatedOverrides.gpuOverride !== undefined ? { size: toCoreSize(nextSize) } : {}),
+          ...(Object.keys(nextOverrides).length ? { overrides: nextOverrides } : {}),
+          ...(nextEgress ? { egress: nextEgress } : {}),
+          ...(options.volumes?.length ? { volumes: [...options.volumes] } : {}),
+          ...(options.s3Mounts?.length ? { s3_mounts: options.s3Mounts.map((m) => normalizeS3Mount(m)) } : {}),
+        }
         const sandbox: Sandbox = Object.keys(corePatch).length ? { ...given, plugins: { ...given.plugins, core: { ...given.plugins.core, ...corePatch } } } : given
         const flags = { firstBoot: sandbox.snapshotId === null, planning: true }
+        const res = effectiveResourcesOf(sandbox, defaultResources())
+        yield* ensureGpuCapability(res)
         const spec = yield* sandboxSpec(sandbox, flags)
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
         // One that has a snapshot wakes from it, whatever a new one would start from: a plugin's
         // refusal of that is not about this sandbox.
-        const image = yield* flags.firstBoot ? startSpec : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
-        const res = effectiveResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
+        const image =
+          options.image !== undefined && flags.firstBoot
+            ? canPrebuild
+              ? { ...imageSpec(), prebuilt: options.image, steps: [] }
+              : yield* noImages()
+            : yield* flags.firstBoot
+              ? startSpec
+              : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
+        const effectiveTimeoutHours = nextOverrides.timeout_seconds !== undefined ? nextOverrides.timeout_seconds / 3600 : settings.timeoutHours
+        const effectiveIdleMinutes = nextOverrides.idle_minutes
         const plan: Plan = {
           sandbox: name,
           profile: profile.name,
@@ -3108,7 +3823,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           repo: sandbox.repo,
           repos: extraRepos(sandbox, settings.repos),
           image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })), ...(image.prebuilt !== undefined ? { prebuilt: image.prebuilt } : {}) },
-          resources: { cpu: res.cpu, memoryMiB: res.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
+          resources: {
+            cpu: res.cpu,
+            memoryMiB: res.memoryMiB,
+            timeoutHours: effectiveTimeoutHours,
+            lifetimeLimit: provider.lifetimeLimit !== false,
+            ...(effectiveIdleMinutes !== undefined ? { idleMinutes: effectiveIdleMinutes } : {}),
+            ...(res.gpu ? { gpu: res.gpu, gpuCount: res.gpuCount ?? 1 } : {}),
+            ...(settings.region ? { region: settings.region } : {}),
+          },
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
         }
@@ -3445,6 +4168,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Not going by what this machine last saw: where it runs there may be nothing to go by,
         // and a run that could not read the schedules has to say so, not find nothing due.
         yield* sharing.pull
+        const expired = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && isExpired(s, now) && only(s))
+        if (expired.length) {
+          yield* Effect.forEach(
+            expired,
+            (s) =>
+              rm(s.name, { force: true }).pipe(
+                Effect.tap(() => Effect.sync(() => say(`${s.name}: TTL expired; removed`))),
+                Effect.catch(() => Effect.void),
+              ),
+            { concurrency: 4, discard: true },
+          )
+        }
         const scheduled = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && scheduleOf(s.plugins.core?.wake) && only(s))
         const outcomes: WakeOutcome[] = []
         for (const listed of scheduled) {
@@ -3777,8 +4512,150 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
+    type CustomImageEntry = { imageId: string; provider: string; base: string; owner?: string }
+    const customImageCachePath = join(profile.dir, "custom-images.json")
+    const readCustomImageCache = (): Record<string, CustomImageEntry> => {
+      try {
+        const raw = JSON.parse(readFileSync(customImageCachePath, "utf8"))
+        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
+      } catch {
+        return {}
+      }
+    }
+    const writeCustomImageCache = (cache: Record<string, CustomImageEntry>) => {
+      mkdirSync(dirname(customImageCachePath), { recursive: true, mode: 0o700 })
+      const tmp = `${customImageCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`
+      writeFileSync(tmp, JSON.stringify(cache, null, 2), { mode: 0o600 })
+      renameSync(tmp, customImageCachePath)
+    }
+    const withCustomImageLock = async <T>(fn: () => T): Promise<T> => {
+      mkdirSync(dirname(customImageCachePath), { recursive: true, mode: 0o700 })
+      const lockDir = `${customImageCachePath}.lock`
+      let held = false
+      for (let attempt = 0; attempt < 200 && !held; attempt++) {
+        try {
+          mkdirSync(lockDir)
+          held = true
+        } catch {
+          try {
+            if (Date.now() - statSync(lockDir).mtimeMs > 30_000) rmSync(lockDir, { recursive: true, force: true })
+          } catch {
+            // Released concurrently.
+          }
+          await new Promise((r) => setTimeout(r, 25))
+        }
+      }
+      if (!held) throw fail(`timed out waiting for custom image cache lock (${lockDir})`)
+      try {
+        return fn()
+      } finally {
+        try {
+          rmSync(lockDir, { recursive: true, force: true })
+        } catch {
+          // Best-effort unlock.
+        }
+      }
+    }
+    const askControlJson = <A>(argv: ReadonlyArray<string>, stdin?: string) =>
+      Effect.tryPromise({
+        try: async () => {
+          let stdout = ""
+          let stderr = ""
+          const res = await askControl(
+            control!.url,
+            { profile: profile.name, argv: own ? argv : ["--provider", provider.name, ...argv], ...(stdin !== undefined ? { stdin } : {}) },
+            {
+              stdout: (chunk) => { stdout += chunk },
+              stderr: (chunk) => { stderr += chunk; process.stderr.write(chunk) },
+            },
+          )
+          if (res.exit !== 0) throw fail(stderr.trim() || `${profile.name}'s control plane did not finish \`sbx ${argv.join(" ")}\``)
+          return JSON.parse(stdout) as A
+        },
+        catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+      })
+
+    const buildCustomImage = (spec: CustomImageSpec): Effect.Effect<BuiltImage, SbxError> =>
+      Effect.gen(function* () {
+        if (control) {
+          return yield* askControlJson<BuiltImage>(["_image", "build"], JSON.stringify(spec))
+        }
+        const hasCustom = Boolean(spec.base?.trim() || spec.commands?.length)
+        if (hasCustom && settings.adHocImages === false) {
+          return yield* fail(`profile ${profile.name} disables ad-hoc custom images ([image] ad_hoc = false)`)
+        }
+        if (!canPrebuild) return yield* noImages()
+        const commands = yield* Effect.try({
+          try: () => checkedImage((msg) => { throw fail(msg) }, spec.commands ?? []),
+          catch: asSbx("image"),
+        })
+        const baseSpec = hasCustom ? imageSpec() : yield* startSpec
+        const effectiveBase = spec.base?.trim() || baseSpec.base
+        const hash = customImageHash(effectiveBase, commands, provider.name, baseSpec.steps, baseSpec.prebuilt ?? null, hasCustom)
+        const cachedHit = yield* Effect.tryPromise({
+          try: () =>
+            withCustomImageLock(() => {
+              const hit = readCustomImageCache()[hash]
+              return hit && hit.provider === provider.name && hit.imageId ? hit : null
+            }),
+          catch: asSbx("image"),
+        })
+        if (cachedHit) {
+          return { imageId: cachedHit.imageId, provider: provider.name, hash, cached: true }
+        }
+        const imgSpec: ImageSpec = hasCustom
+          ? {
+              base: effectiveBase,
+              steps: [
+                ...baseSpec.steps,
+                ...(commands.length ? [{ id: "custom", order: 9999, commands }] : []),
+              ],
+            }
+          : baseSpec
+        const imageId = yield* provider.buildImage!(imgSpec, { announceBuild: say })
+        const owner = account() || me()
+        yield* Effect.tryPromise({
+          try: () =>
+            withCustomImageLock(() => {
+              const cache = readCustomImageCache()
+              cache[hash] = { imageId, provider: provider.name, base: effectiveBase, ...(owner ? { owner } : {}) }
+              writeCustomImageCache(cache)
+            }),
+          catch: asSbx("image"),
+        })
+        return { imageId, provider: provider.name, hash, cached: false }
+      })
+
+    const rmCustomImage = (imageId: string): Effect.Effect<{ readonly imageId: string; readonly removed: boolean }, SbxError> =>
+      Effect.gen(function* () {
+        if (control) {
+          return yield* askControlJson<{ readonly imageId: string; readonly removed: boolean }>(["_image", "rm", imageId])
+        }
+        const outcome = yield* Effect.tryPromise({
+          try: () =>
+            withCustomImageLock(() => {
+              const cache = readCustomImageCache()
+              const matches = Object.entries(cache).filter(([, v]) => v.imageId === imageId && v.provider === provider.name)
+              if (!matches.length) return { removed: false as const }
+              if (acting && !servedAdmin()) {
+                const caller = account()
+                if (!caller || matches.some(([, v]) => !v.owner || v.owner !== caller)) {
+                  throw fail(`only an admin or the image's creator may remove custom image ${imageId}`)
+                }
+              }
+              for (const [k] of matches) delete cache[k]
+              writeCustomImageCache(cache)
+              return { removed: true as const }
+            }),
+          catch: asSbx("image"),
+        })
+        if (!outcome.removed) return { imageId, removed: false }
+        yield* provider.deleteSnapshot(imageId).pipe(Effect.catch(() => Effect.void))
+        return { imageId, removed: true }
+      })
+
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, openFileWrite, readFileStream, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun, buildCustomImage, rmCustomImage,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

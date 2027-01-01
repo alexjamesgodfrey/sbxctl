@@ -15,13 +15,15 @@ import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type Prepared
 import type { StateProvider } from "../src/core/state-provider.ts"
 
 /** Everything a provider can do. Every provider snapshots an instance as it exits. */
-export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "egress.allowlist", "tunnels", "connectTokens", "images"]
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "volumes.subPath", "mounts.s3", "egress.allowlist", "tunnels", "connectTokens", "images", "gpu"]
 
 export interface ExecCall {
   /** The instance's id. */
   readonly instance: string
   readonly command: string
-  readonly stdin?: string
+  readonly stdin?: string | Uint8Array
+  readonly env?: Readonly<Record<string, string>>
+  readonly user?: string
   readonly timeoutSeconds?: number
 }
 
@@ -208,6 +210,8 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
           instance: instance.id,
           command,
           ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+          ...(opts?.env !== undefined ? { env: opts.env } : {}),
+          ...(opts?.user !== undefined ? { user: opts.user } : {}),
           ...(opts?.timeoutSeconds !== undefined ? { timeoutSeconds: opts.timeoutSeconds } : {}),
         }
         instance.execs.push(call)
@@ -220,7 +224,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
           return Effect.fail(new SbxError({ message: `${name} exec: ${cause instanceof Error ? cause.message : String(cause)}`, cause }))
         }
         const result: ExecResult = { code: answer.code ?? 0, stdout: answer.stdout ?? "", stderr: answer.stderr ?? "" }
-        if (command === "bash -s" && call.stdin !== undefined && result.code === 0) {
+        if (command === "bash -s" && typeof call.stdin === "string" && result.code === 0) {
           const upload = readUpload(call.stdin)
           if (upload.clears) for (const path of [...instance.files.keys()]) if (path.startsWith("/run/sbx/")) instance.files.delete(path)
           for (const [path, file] of upload.files) instance.files.set(path, file)

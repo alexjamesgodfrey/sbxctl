@@ -51,7 +51,7 @@ const context = (o: { name?: string; ports?: Array<{ name: string; port: number 
 
 interface Call {
   readonly command: string
-  readonly stdin?: string
+  readonly stdin?: string | Uint8Array
 }
 const instance = (calls: Call[] = [], sidecar: Call[] = []): Instance => ({
   id: "sb-1",
@@ -124,7 +124,7 @@ describe("the ssh plugin", () => {
 
     expect(calls).toHaveLength(1)
     expect(calls[0]!.command).toBe(`/run/sbx/ssh/person.sh '${account()}'`)
-    const [key] = calls[0]!.stdin!.split("\n")
+    const [key] = String(calls[0]!.stdin!).split("\n")
     expect(key).toMatch(/^ssh-ed25519 /)
     expect(existsSync(paths.keyPath())).toBe(true)
     expect(started).toEqual(["team/api"])

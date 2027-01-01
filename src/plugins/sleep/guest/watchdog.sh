@@ -25,6 +25,12 @@ while [ ! -e /run/sbx/stopping ] && [ -x /run/sbx/sleep/verdict.sh ]; do
   [ "$summary" = "$previous" ] || say "${reason:-$summary}"
   previous=$summary
   if [ -n "$reason" ]; then
+    if [ "${SBX_EPHEMERAL:-0}" = "1" ]; then
+      say "ephemeral sandbox: exiting without snapshot ($reason)"
+      touch /run/sbx/stopping /run/sbx/sbx-skip-exit
+      kill -TERM "$(cat /run/sbx/pid 2>/dev/null || echo 1)" 2>/dev/null || exit 0
+      exit 0
+    fi
     exec /run/sbx/sleep.sh "$reason" >/dev/null
   fi
 done

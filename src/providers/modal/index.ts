@@ -12,7 +12,8 @@ import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import type { App, Image, ModalClient, OutboundRoute, Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
-import { STATE_DIR } from "../../core/host.ts"
+import { stdinToBytes, validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
+import { sq, STATE_DIR } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
@@ -59,7 +60,7 @@ export const outboundRoutes = (
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images", "egress.allowlist",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "mounts.s3", "tunnels", "connectTokens", "images", "egress.allowlist", "gpu",
 ])
 
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
@@ -353,15 +354,22 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
       type SidecarOutcome = { readonly ok: true } | { readonly ok: false; readonly cause: unknown }
 
-      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean; readonly stopOnLine?: string; readonly onStarted?: () => void }
+      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string | Uint8Array; readonly env?: Readonly<Record<string, string>>; readonly user?: string; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean; readonly stopOnLine?: string; readonly onStarted?: () => void }
       const execIn = async (sb: Sandbox, command: string, opts?: ExecIn): Promise<ExecResult> => {
-        const p = await sb.exec(["bash", "-c", command], { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 })
+        const env = validateExecEnv(opts?.env)
+        const user = validateExecUser(opts?.user)
+        const argv = user ? wrapExecArgv(["bash", "-c", command], { user, ...(env ? { env } : {}) }) : ["bash", "-c", command]
+        const p = await sb.exec(argv, {
+          mode: "binary",
+          timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
+          ...(!user && env ? { env } : {}),
+        })
         opts?.onStarted?.()
         if (opts?.onStdout) {
           const writePromise =
             opts.stdin !== undefined
               ? (async () => {
-                  await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin!))
+                  await p.stdin.writeBytes(stdinToBytes(opts.stdin!))
                   await p.stdin.close()
                 })().catch(() => {})
               : Promise.resolve()
@@ -375,7 +383,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           return { code, stdout: decoder.decode(outBytes), stderr: decoder.decode(err) }
         }
         if (opts?.stdin !== undefined) {
-          await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin))
+          await p.stdin.writeBytes(stdinToBytes(opts.stdin))
           await p.stdin.close()
         }
         const [out, err] = await Promise.all([p.stdout.readBytes(), p.stderr.readBytes()])
@@ -387,6 +395,77 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         id: sb.sandboxId,
         exec: (command, opts) =>
           attempt("exec", () => execIn(sb, command, opts)),
+        openFileWrite: (filePath, opts) =>
+          attempt("openFileWrite", async () => {
+            const user = validateExecUser(opts?.user)
+            if (opts?.mode !== undefined && !/^[0-7]{3,4}$/.test(opts.mode)) {
+              throw new Error(`invalid file mode ${JSON.stringify(opts.mode)}`)
+            }
+            const mkdir = opts?.mkdir ?? true
+            const tmp = `${filePath}.sbx-tmp-${randomBytes(6).toString("hex")}`
+            const dirStep = mkdir ? `mkdir -p "$(dirname "$p")" && ` : ""
+            const chmodStep = opts?.mode ? ` && chmod ${opts.mode} "$t"` : ""
+            const script = `p=${sq(filePath)}; t=${sq(tmp)}; ${dirStep}cat > "$t"${chmodStep}`
+            const argv = user ? wrapExecArgv(["bash", "-c", script], { user }) : ["bash", "-c", script]
+            const p = await sb.exec(argv, { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 600) * 1000 })
+            let size = 0
+            let closed = false
+            return {
+              write: async (chunk: Uint8Array) => {
+                if (closed) throw new Error("file write stream is closed")
+                size += chunk.byteLength
+                await p.stdin.writeBytes(chunk)
+              },
+              close: async () => {
+                if (closed) return { size }
+                closed = true
+                await p.stdin.close()
+                const [err, code] = await Promise.all([p.stderr.readBytes().catch(() => new Uint8Array()), p.wait()])
+                if (code !== 0) {
+                  await execIn(sb, `rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) }).catch(() => {})
+                  throw new Error(`writing ${filePath}: ${decoder.decode(err).trim() || `exit ${code}`}`)
+                }
+                const mv = await execIn(sb, `mv -f ${sq(tmp)} ${sq(filePath)}`, { ...(user ? { user } : {}) })
+                if (mv.code !== 0) {
+                  await execIn(sb, `rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) }).catch(() => {})
+                  throw new Error(`committing ${filePath}: ${(mv.stderr || mv.stdout).trim() || `exit ${mv.code}`}`)
+                }
+                return { size }
+              },
+              abort: async () => {
+                if (closed) return
+                closed = true
+                try { await p.stdin.close() } catch {}
+                await p.wait().catch(() => {})
+                await execIn(sb, `rm -f ${sq(tmp)}`, { ...(user ? { user } : {}) }).catch(() => {})
+              },
+            }
+          }),
+        readFileStream: (filePath, opts) =>
+          attempt("readFileStream", async () => {
+            const user = validateExecUser(opts?.user)
+            const script = `p=${sq(filePath)}; if [ -d "$p" ]; then exit 67; fi; if [ ! -e "$p" ]; then exit 66; fi; cat "$p"`
+            const argv = user ? wrapExecArgv(["bash", "-c", script], { user }) : ["bash", "-c", script]
+            const p = await sb.exec(argv, { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 600) * 1000 })
+            const reader = (p.stdout as unknown as ReadableStream<Uint8Array>).getReader()
+            return new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                const { value, done } = await reader.read()
+                if (value && value.byteLength > 0) controller.enqueue(value instanceof Uint8Array ? value : new Uint8Array(value))
+                if (done) {
+                  reader.releaseLock()
+                  const [err, code] = await Promise.all([p.stderr.readBytes().catch(() => new Uint8Array()), p.wait()])
+                  if (code === 66) controller.error(new SbxError({ message: `no such file: ${filePath}` }))
+                  else if (code === 67) controller.error(new SbxError({ message: `path is a directory: ${filePath}` }))
+                  else if (code !== 0) controller.error(new SbxError({ message: `reading ${filePath}: ${decoder.decode(err).trim() || `exit ${code}`}` }))
+                  else controller.close()
+                }
+              },
+              cancel() {
+                void reader.cancel().catch(() => {})
+              },
+            })
+          }),
         alive: attempt("poll", async () => (await sb.poll()) === null),
         streamBoot: (payload, onLine, opts) =>
           attempt("boot stream", async () => {
@@ -577,6 +656,14 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           Effect.tryPromise({
             try: async () => {
               const { spec } = request
+              if (request.gpu && spec.runtime === "vm") {
+                throw new SbxError({ message: `Modal does not support GPUs (${request.gpu}) with runtime = "vm"; remove runtime = "vm" or omit --gpu` })
+              }
+              if (request.gpu && spec.s3Mounts?.length) {
+                throw new SbxError({
+                  message: `Modal does not support S3 cloudBucketMounts on GPU sandboxes (${request.gpu}); use a Modal Volume (Mount.from_volume) or omit --gpu`,
+                })
+              }
               const { OutboundPolicy, OutboundRoute } = await loadModal()
               const tok = request.prepared?.token as Partial<ModalPrepared> | undefined
               const matchingPrepared =
@@ -596,6 +683,24 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               const [initialImage, { routes, sidecarPreps }] = matchingPrepared
                 ? [await resolveImage(), matchingPrepared]
                 : await Promise.all([resolveImage(), prepareResources(spec, announceBuild)])
+              const modalClient = await client()
+              const volumesMap: Record<string, Awaited<ReturnType<ModalClient["volumes"]["fromName"]>>> = {}
+              for (const v of spec.volumes ?? []) {
+                if (v.subPath) {
+                  throw new SbxError({ message: `Modal does not support volume subPath mounting (${v.subPath} of ${v.name})` })
+                }
+                const vol = await modalClient.volumes.fromName(v.name, { createIfMissing: !v.readOnly })
+                volumesMap[v.mountPath] = v.readOnly ? vol.withMountOptions({ readOnly: true }) : vol
+              }
+              const cloudBucketMountsMap: Record<string, ReturnType<ModalClient["cloudBucketMounts"]["create"]>> = {}
+              for (const m of spec.s3Mounts ?? []) {
+                const keyPrefix = m.key ?? (m.prefix ? `${m.prefix.replace(/\/+$/, "")}/` : undefined)
+                cloudBucketMountsMap[m.mountPath] = modalClient.cloudBucketMounts.create(m.bucket, {
+                  readOnly: m.readOnly,
+                  ...(keyPrefix ? { keyPrefix } : {}),
+                  ...(m.secret ? { secret: await getSecretRef(m.secret) } : {}),
+                })
+              }
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0
@@ -609,6 +714,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 env: { ...spec.env },
                 ...modalCpu(request.cpu, options.cpuReserved, spec.runtime),
                 memoryMiB: request.memoryMiB,
+                ...(request.gpu ? { gpu: request.gpu } : {}),
                 timeoutMs: request.timeoutSeconds * 1000,
                 ...(request.region ? { regions: [request.region] } : {}),
                 ...(spec.runtime ? { runtime: spec.runtime } : {}),
@@ -623,9 +729,11 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   : {}),
                 ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                 ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
+                ...(Object.keys(volumesMap).length ? { volumes: volumesMap } : {}),
+                ...(Object.keys(cloudBucketMountsMap).length ? { cloudBucketMounts: cloudBucketMountsMap } : {}),
                 // Snapshot the filesystem whenever the instance exits, which is what lets a
                 // sandbox put itself to sleep (see `exitSnapshot`).
-                experimentalOptions: { enable_exit_snapshot: true, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
+                experimentalOptions: { enable_exit_snapshot: !request.noSnapshot, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
               }
               const createSandbox = async (img: Image) =>
                 withApp(async (resolved) => (await client()).sandboxes.create(resolved, img, createOptions))

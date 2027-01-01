@@ -400,4 +400,106 @@ describe("sbx bridge --stdio", () => {
       expect(await client.close()).toBe(0)
     }
   })
+
+  test("supports env, user, binary stdinBase64 on exec, user on file.*, and cpu/memory resize", async () => {
+    const env = makeWorld("m1-exec-res", false)
+    const client = startBridge(env)
+    const uid = typeof process.getuid === "function" ? String(process.getuid()) : "0"
+    try {
+      const up = await client.call("sandbox.up", { name: "m1-box", cpu: 2, memory: "4G" })
+      expect(up.sandbox.resources).toEqual({ cpu: 2, memoryMiB: 4096 })
+
+      const raw = Buffer.from([0x00, 0xff, 0xfe, 0x01, 0x61, 0x62, 0x63])
+      const ex = await client.call("sandbox.exec", {
+        name: "m1-box",
+        command: "python3 -c 'import os, sys; b = sys.stdin.buffer.read(); print(os.environ[\"M1_K\"], b.hex())'",
+        env: { M1_K: "hello" },
+        user: uid,
+        stdinBase64: raw.toString("base64"),
+      })
+      expect(ex.code).toBe(0)
+      expect(ex.stdout.trim()).toBe(`hello ${raw.toString("hex")}`)
+
+      // Reject mutually exclusive stdin + stdinBase64 and invalid env/user
+      await expect(client.call("sandbox.exec", { name: "m1-box", command: "true", stdin: "a", stdinBase64: "YQ==" })).rejects.toMatchObject({ kind: "invalid_params" })
+      await expect(client.call("sandbox.exec", { name: "m1-box", command: "true", env: { SBX_AGENT_BAD: "1" } })).rejects.toMatchObject({ kind: "invalid_params" })
+      await expect(client.call("sandbox.exec", { name: "m1-box", command: "true", user: "bad;user" })).rejects.toMatchObject({ kind: "invalid_params" })
+
+      // file.* with user
+      const wr = await client.call("file.write", { name: "m1-box", path: "u/bin.dat", contentBase64: raw.toString("base64"), user: uid })
+      expect(wr.size).toBe(raw.length)
+      const rd = await client.call("file.read", { name: "m1-box", path: "u/bin.dat", user: uid })
+      expect(Buffer.from(rd.contentBase64, "base64").equals(raw)).toBe(true)
+      expect((await client.call("file.stat", { name: "m1-box", path: "u/bin.dat", user: uid })).isFile).toBe(true)
+      expect((await client.call("file.list", { name: "m1-box", path: "u", user: uid })).entries.map((e: any) => e.name)).toEqual(["bin.dat"])
+      expect((await client.call("file.rm", { name: "m1-box", path: "u/bin.dat", user: uid })).removed).toBe(true)
+
+      // sandbox.resize
+      const resized = await client.call("sandbox.resize", { name: "m1-box", cpu: 4, memory: "8G", wake: false })
+      expect(resized.changed).toBe(true)
+      expect(resized.resources).toEqual({ cpu: 4, memoryMiB: 8192 })
+      expect(resized.sandbox.resources).toEqual({ cpu: 4, memoryMiB: 8192 })
+      await client.call("sandbox.rm", { names: ["m1-box"], force: true })
+    } finally {
+      expect(await client.close()).toBe(0)
+    }
+  })
+
+  test("streams binary files >2 MiB, rejects out-of-order seq, cleans up on abort, and hides/reaps ephemeral sandboxes on EOF", async () => {
+    const env = makeWorld("m2-stream-eph", false)
+    const client = startBridge(env)
+    try {
+      const ping = await client.call("ping")
+      expect(ping.capabilities).toContain("file.stream")
+      expect(ping.capabilities).toContain("sandbox.ephemeral")
+
+      // Ephemeral sandbox hidden from default list, shown with includeEphemeral: true
+      const up = await client.call("sandbox.up", { name: "eph-s2", ephemeral: true, ttl: "10m" })
+      expect(up.sandbox.ephemeral).toBe(true)
+      expect(typeof up.sandbox.expiresAt).toBe("string")
+      expect((await client.call("sandbox.list")).sandboxes.map((s: any) => s.name)).toEqual([])
+      expect((await client.call("sandbox.list", { includeEphemeral: true })).sandboxes.map((s: any) => s.name)).toEqual(["eph-s2"])
+
+      // Stream write >2 MiB binary payload across chunks
+      const totalBytes = 2 * 1024 * 1024 + 137
+      const payload = Buffer.allocUnsafe(totalBytes)
+      for (let i = 0; i < totalBytes; i++) payload[i] = (i * 31 + 7) & 0xff
+      const { handleId } = await client.call("file.write.open", { name: "eph-s2", path: "big/blob.bin", mode: "0640" })
+      // Out-of-order seq is rejected
+      await expect(client.call("file.write.chunk", { handleId, seq: 1, dataBase64: "YQ==" })).rejects.toMatchObject({ kind: "invalid_params" })
+      const chunkSz = 256 * 1024
+      let seq = 0
+      for (let off = 0; off < totalBytes; off += chunkSz) {
+        const slice = payload.subarray(off, Math.min(off + chunkSz, totalBytes))
+        const res = await client.call("file.write.chunk", { handleId, seq: seq++, dataBase64: slice.toString("base64") })
+        expect(res.ok).toBe(true)
+      }
+      const closed = await client.call("file.write.close", { handleId })
+      expect(closed).toEqual({ path: "big/blob.bin", size: totalBytes, aborted: false })
+
+      // Stream read back and verify exact byte match
+      const rd = await client.stream("file.read.stream", { name: "eph-s2", path: "big/blob.bin", chunkSize: chunkSz })
+      const received = Buffer.concat(rd.chunks.filter((c) => c.stream === "data").map((c) => Buffer.from(c.data, "base64")))
+      expect(rd.result.size).toBe(totalBytes)
+      expect(received.equals(payload)).toBe(true)
+
+      // Abort leaves no committed file
+      const abortHandle = (await client.call("file.write.open", { name: "eph-s2", path: "big/aborted.bin" })).handleId
+      await client.call("file.write.chunk", { handleId: abortHandle, seq: 0, dataBase64: Buffer.from("partial").toString("base64") })
+      expect(await client.call("file.write.close", { handleId: abortHandle, abort: true })).toEqual({ path: "big/aborted.bin", size: 0, aborted: true })
+      expect((await client.call("file.stat", { name: "eph-s2", path: "big/aborted.bin" })).exists).toBe(false)
+
+      // Closing the bridge WITHOUT calling sandbox.rm reaps the ephemeral sandbox automatically!
+    } finally {
+      expect(await client.close()).toBe(0)
+    }
+
+    // Verify in a fresh bridge session that eph-s2 was reaped
+    const verify = startBridge(env)
+    try {
+      expect((await verify.call("sandbox.list", { includeEphemeral: true })).sandboxes).toEqual([])
+    } finally {
+      expect(await verify.close()).toBe(0)
+    }
+  })
 })

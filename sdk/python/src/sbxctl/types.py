@@ -51,6 +51,40 @@ class WakeInfo:
 
 
 @dataclass(frozen=True)
+class BuiltImage:
+    image_id: str
+    provider: str
+    hash: str
+    cached: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BuiltImage:
+        return cls(
+            image_id=str(data["imageId"]),
+            provider=str(data.get("provider", "")),
+            hash=str(data.get("hash", "")),
+            cached=bool(data.get("cached", False)),
+        )
+
+
+@dataclass(frozen=True)
+class SandboxResources:
+    cpu: float
+    memory_mib: int
+    gpu: Optional[str] = None
+    gpu_count: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SandboxResources:
+        return cls(
+            cpu=float(data.get("cpu", 0)),
+            memory_mib=int(data.get("memoryMiB", 0)),
+            gpu=data.get("gpu"),
+            gpu_count=int(data["gpuCount"]) if data.get("gpuCount") is not None else None,
+        )
+
+
+@dataclass(frozen=True)
 class SandboxInfo:
     name: str
     profile: str
@@ -66,11 +100,15 @@ class SandboxInfo:
     slept_at: Optional[str]
     wake: Optional[WakeInfo] = None
     tags: dict[str, str] = field(default_factory=dict)
+    resources: Optional[SandboxResources] = None
+    ephemeral: bool = False
+    expires_at: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
         raw_wake = data.get("wake")
         raw_tags = data.get("tags") or {}
+        raw_res = data.get("resources")
         return cls(
             name=str(data["name"]),
             profile=str(data["profile"]),
@@ -86,6 +124,9 @@ class SandboxInfo:
             slept_at=data.get("sleptAt"),
             wake=WakeInfo.from_dict(raw_wake) if isinstance(raw_wake, Mapping) else None,
             tags={str(k): str(v) for k, v in raw_tags.items()},
+            resources=SandboxResources.from_dict(raw_res) if isinstance(raw_res, Mapping) else None,
+            ephemeral=bool(data.get("ephemeral", False)),
+            expires_at=data.get("expiresAt"),
         )
 
 
@@ -101,6 +142,27 @@ class UrlInfo:
             name=str(data.get("name", "")),
             url=data.get("url"),
             note=data.get("note"),
+        )
+
+
+@dataclass(frozen=True)
+class ResizeResult:
+    sandbox: SandboxInfo
+    before: SandboxResources
+    resources: SandboxResources
+    changed: bool
+    snapshot_id: Optional[str] = None
+    urls: tuple[UrlInfo, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ResizeResult:
+        return cls(
+            sandbox=SandboxInfo.from_dict(data["sandbox"]),
+            before=SandboxResources.from_dict(data.get("before") or {}),
+            resources=SandboxResources.from_dict(data.get("resources") or {}),
+            changed=bool(data.get("changed", False)),
+            snapshot_id=data.get("snapshotId"),
+            urls=tuple(UrlInfo.from_dict(u) for u in (data.get("urls") or [])),
         )
 
 

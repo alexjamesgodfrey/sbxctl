@@ -717,6 +717,82 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
       Date.now = origDateNow
     }
   })
+
+  test("exec encodes binary Uint8Array stdin as base64 and forwards env and user", async () => {
+    const gatewayKey = randomBytes(32)
+    const podTok = "tok-exec-extras"
+    let receivedBody: Record<string, unknown> | null = null
+    const srv = startMockGateway(gatewayKey, { "10.0.0.9": podTok }, {
+      customFetch: (req, _pwq, _podIp, rest) => {
+        if (rest !== "exec") return null
+        return req.text().then((body) => {
+          receivedBody = JSON.parse(body) as Record<string, unknown>
+          return new Response(
+            `${JSON.stringify({ t: "o", d: Buffer.from("ok\n", "utf8").toString("base64") })}\n${JSON.stringify({ t: "x", code: 0 })}\n`,
+            { status: 200, headers: { "content-type": "application/x-ndjson" } },
+          )
+        })
+      },
+    })
+    const client = mkAgentClient({ gatewayHmacKey: gatewayKey, gatewayPort: srv.port, tcpProbe: async () => true })
+    const raw = new Uint8Array([0x00, 0xff, 0xfe, 0x01, 0x42])
+    const target = { clusterKey: "c-exec", nodeInternalIp: "127.0.0.1", podIp: "10.0.0.9", podToken: podTok }
+    const res = await client.exec(target, { cmd: ["cat"], inSandbox: true, stdin: raw, env: { FOO: "bar" }, user: "1000:1000", timeoutMs: 5000 })
+    expect(res.exitCode).toBe(0)
+    expect(receivedBody).toMatchObject({
+      cmd: ["cat"],
+      inSandbox: true,
+      stdinB64: Buffer.from(raw).toString("base64"),
+      env: { FOO: "bar" },
+      user: "1000:1000",
+    })
+  })
+
+  test("putFileChunk and getFileStream talk to /v1/files and surface 404 for older agents", async () => {
+    const gatewayKey = randomBytes(32)
+    const podTok = "tok-files"
+    const uploads = new Map<string, Buffer>()
+    let return404 = false
+    const srv = startMockGateway(gatewayKey, { "10.0.0.10": podTok }, {
+      customFetch: (req, pwq, _podIp, rest) => {
+        if (rest !== "files") return null
+        if (return404) return new Response('{"error":"not found"}', { status: 404 })
+        const u = new URL(`http://local${pwq}`)
+        const path = u.searchParams.get("path") ?? ""
+        const op = u.searchParams.get("op") ?? ""
+        if (req.method === "PUT") {
+          return req.arrayBuffer().then((buf) => {
+            if (op === "append") {
+              const prev = uploads.get(path) ?? Buffer.alloc(0)
+              const next = Buffer.concat([prev, Buffer.from(buf)])
+              uploads.set(path, next)
+              return Response.json({ path, size: buf.byteLength })
+            }
+            if (op === "commit") return Response.json({ path, size: uploads.get(path)?.length ?? 0 })
+            uploads.delete(path)
+            return Response.json({ path, size: 0 })
+          })
+        }
+        const data = uploads.get(path)
+        if (!data) return new Response('{"error":"missing"}', { status: 404 })
+        return new Response(new Uint8Array(data), { status: 200, headers: { "content-type": "application/octet-stream" } })
+      },
+    })
+    const client = mkAgentClient({ gatewayHmacKey: gatewayKey, gatewayPort: srv.port, tcpProbe: async () => true })
+    const target = { clusterKey: "c-files", nodeInternalIp: "127.0.0.1", podIp: "10.0.0.10", podToken: podTok }
+    const part1 = Buffer.from("hello ")
+    const part2 = Buffer.from("streaming!")
+    await client.putFileChunk(target, { path: "/tmp/a.bin", uploadId: "up12345678", op: "append", chunk: part1 })
+    await client.putFileChunk(target, { path: "/tmp/a.bin", uploadId: "up12345678", op: "append", chunk: part2 })
+    const committed = await client.putFileChunk(target, { path: "/tmp/a.bin", uploadId: "up12345678", op: "commit", mode: "640" })
+    expect(committed.size).toBe(part1.length + part2.length)
+    const stream = await client.getFileStream(target, { path: "/tmp/a.bin" })
+    const got = Buffer.from(await new Response(stream).arrayBuffer())
+    expect(got.toString("utf8")).toBe("hello streaming!")
+
+    return404 = true
+    await expect(client.getFileStream(target, { path: "/tmp/a.bin" })).rejects.toMatchObject({ status: 404 })
+  })
 })
 
 

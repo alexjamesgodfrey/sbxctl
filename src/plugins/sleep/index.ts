@@ -46,18 +46,22 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
   }
   if (!(check >= 5)) throw new Error(`sleep: checkSeconds is at least 5, not ${check}`)
 
-  // A preview may have a shorter fuse than the sandboxes people work in.
-  const idleSeconds = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") =>
-    Math.round(((kind === "preview" ? ctx.settings.preview.idleMinutes : undefined) ?? options.idleMinutes ?? ctx.settings.idleMinutes) * 60)
+  // A preview may have a shorter fuse than the sandboxes people work in; per-sandbox overrides win.
+  const idleSeconds = (ctx: ProfileContext, kind: "dev" | "preview" = "dev", overrideMinutes?: number) =>
+    Math.round((overrideMinutes ?? (kind === "preview" ? ctx.settings.preview.idleMinutes : undefined) ?? options.idleMinutes ?? ctx.settings.idleMinutes) * 60)
   const minutes = (seconds: number) => `${Math.floor(seconds / 60)}m`
-  const rule = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") => `after ${minutes(idleSeconds(ctx, kind))} without use${ignore.length ? ` (not counting ${ignore.join(", ")})` : ""}`
+  const rule = (ctx: ProfileContext, kind: "dev" | "preview" = "dev", overrideMinutes?: number) => {
+    const idle = idleSeconds(ctx, kind, overrideMinutes)
+    return idle <= 0 ? "never (idle sleep disabled)" : `after ${minutes(idle)} without use${ignore.length ? ` (not counting ${ignore.join(", ")})` : ""}`
+  }
 
   return {
     id: "sleep",
     kind: "core",
     doctor: (ctx): Finding[] => [{ level: "info", label: `sleep: ${rule(ctx)}; sandboxes put themselves to sleep` }],
     guest: (ctx) => {
-      const idle = idleSeconds(ctx, ctx.sandbox.kind)
+      const idle = idleSeconds(ctx, ctx.sandbox.kind, ctx.sandbox.idleMinutes)
+      const effectiveTimeoutHours = ctx.sandbox.timeoutSeconds !== undefined ? ctx.sandbox.timeoutSeconds / 3600 : ctx.settings.timeoutHours
       const probes: GuestStep[] = keepAwake.map(({ name, command }) => ({
         kind: "activity",
         name,
@@ -71,7 +75,7 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
           SBX_SLEEP_IDLE_SECONDS: String(idle),
           SBX_SLEEP_IGNORE: ignore.join(" "),
           // 0: no limit to sleep ahead of, on a provider that lets an instance run until it is stopped.
-          SBX_SLEEP_LIFETIME_SECONDS: String(ctx.provider.lifetimeLimit === false ? 0 : lifetimeSeconds(ctx.settings.timeoutHours)),
+          SBX_SLEEP_LIFETIME_SECONDS: String(ctx.provider.lifetimeLimit === false ? 0 : lifetimeSeconds(effectiveTimeoutHours)),
           SBX_SLEEP_CHECK_SECONDS: String(check),
         },
         files: [
@@ -81,6 +85,6 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
         steps: [{ kind: "post", order: 90, name: "sleep", script: post }, ...probes],
       }
     },
-    info: (ctx) => [`sleeps by itself ${rule(ctx, ctx.sandbox.kind)}`],
+    info: (ctx) => [`sleeps by itself ${rule(ctx, ctx.sandbox.kind, ctx.sandbox.idleMinutes)}`],
   }
 }

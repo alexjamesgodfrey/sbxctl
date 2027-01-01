@@ -16,15 +16,17 @@ import { checkConfig, configPaths, lockedProblems, meantCommand, meantSetting } 
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./core/names.ts"
 import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type LoadOptions, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
+import { parseEnvFlag, validateExecEnv, validateExecUser } from "./core/exec.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
-import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
+import { CONFIG_DIR, duration, parseDurationSeconds, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
 import { EXTERNAL, isExternalCommand, isGitCloneMode, publishedPorts, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
-import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
+import { parseS3MountFlag, parseVolumeFlag, pushDatasetLocal, resolveModalDatasetOptions } from "./core/mounts.ts"
+import { formatGpu, parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, scheduleReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
@@ -1045,7 +1047,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "ls": {
-      const v = values({ tag: { type: "string", multiple: true }, local: { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ tag: { type: "string", multiple: true }, local: { type: "boolean" }, ephemeral: { type: "boolean" }, all: { type: "boolean" }, json: { type: "boolean" } }).values
       // --tag KEY: it has that tag. --tag KEY=VALUE: and as that value. Several: all of them.
       let wanted: Array<readonly [string, string | undefined]> = []
       try {
@@ -1066,12 +1068,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           return undefined
         }
       }
-      const shown = (sandbox: Sandbox) =>
-        has(sandbox) &&
-        (only === undefined || sandbox.profile === only) &&
-        sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner) &&
-        // A delegator's caller lists only the sandboxes made for its delegation.
-        ((d) => !d || sameDelegation(d, sandbox.plugins.core?.delegation))(delegationOfContext(currentSandboxRequestContext()))
+      const shown = (sandbox: Sandbox) => {
+        const isEph = sandbox.plugins.core?.ephemeral === true
+        if (!v.all && (v.ephemeral ? !isEph : isEph)) return false
+        return (
+          has(sandbox) &&
+          (only === undefined || sandbox.profile === only) &&
+          sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner) &&
+          // A delegator's caller lists only the sandboxes made for its delegation.
+          ((d) => !d || sameDelegation(d, sandbox.plugins.core?.delegation))(delegationOfContext(currentSandboxRequestContext()))
+        )
+      }
       const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
       if (!v.local && only === undefined) {
         for (const n of root.names) {
@@ -2269,6 +2276,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       printJson(await engine((e) => Effect.succeed(e.facts)))
       return 0
     }
+    // Internal: build or remove an ad-hoc custom image (for HTTP SDK control-plane transport).
+    case "_image": {
+      const given = values({})
+      const sub = given.positionals[0]
+      if (sub === "build") {
+        let spec: { base?: string; commands?: string[] }
+        try {
+          const parsed = JSON.parse((await readStdin()) || "{}")
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object")
+          spec = parsed as { base?: string; commands?: string[] }
+        } catch {
+          throw fail("_image build reads a JSON spec on stdin")
+        }
+        if (spec.base !== undefined && typeof spec.base !== "string") throw fail("_image build: base must be a string")
+        if (spec.commands !== undefined && (!Array.isArray(spec.commands) || spec.commands.some((c) => typeof c !== "string"))) {
+          throw fail("_image build: commands must be a string array")
+        }
+        const built = await quietly(true, () => engine((e) => e.buildCustomImage(spec)))
+        printJson(built)
+        return 0
+      }
+      if (sub === "rm") {
+        const imageId = given.positionals[1]
+        if (!imageId) throw fail("usage: _image rm IMAGE_ID")
+        const res = await quietly(true, () => engine((e) => e.rmCustomImage(imageId)))
+        printJson(res)
+        return 0
+      }
+      throw fail("usage: sbx _image build|rm ...")
+    }
     // Internal: something asked of a running instance by its id (stdin: the request, as JSON).
     case "_instance": {
       values({})
@@ -2359,11 +2396,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "image-id": { type: "string" }, volume: { type: "string", multiple: true }, "s3-mount": { type: "string", multiple: true }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, ephemeral: { type: "boolean" }, "no-snapshot": { type: "boolean" }, ttl: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
+      const volumes = (v.volume ?? []).map((spec) => { try { return parseVolumeFlag(spec) } catch (cause) { throw fail(text(cause)) } })
+      const s3Mounts = (v["s3-mount"] ?? []).map((spec) => { try { return parseS3MountFlag(spec) } catch (cause) { throw fail(text(cause)) } })
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
+      if (v.gpu !== undefined) {
+        try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
+      }
+      let timeoutSeconds: number | undefined
+      if (v.timeout !== undefined) {
+        try { timeoutSeconds = parseDurationSeconds(v.timeout) } catch (cause) { throw fail(text(cause)) }
+      }
+      let idleMinutes: number | undefined
+      if (v["idle-minutes"] !== undefined) {
+        const parsed = Number(v["idle-minutes"].trim())
+        if (!v["idle-minutes"].trim() || !Number.isFinite(parsed) || parsed < 0) {
+          throw fail(`--idle-minutes must be 0 or greater (0 disables idle sleep), not ${JSON.stringify(v["idle-minutes"])}`)
+        }
+        idleMinutes = parsed
+      }
+      let ttlSeconds: number | undefined
+      if (v.ttl !== undefined) {
+        try {
+          ttlSeconds = parseDurationSeconds(v.ttl)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+      }
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -2386,9 +2448,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 ...(v.branch ? { branch: v.branch } : {}),
                 ...(clone ? { clone } : {}),
                 ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+                ...(v["image-id"] !== undefined ? { image: v["image-id"] } : {}),
+                ...(volumes.length ? { volumes } : {}),
+                ...(s3Mounts.length ? { s3Mounts } : {}),
                 ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+                ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
+                ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+                ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+                ...(v.workdir !== undefined ? { workdir: v.workdir } : {}),
+                ...(v["block-network"] ? { blockNetwork: true } : {}),
+                ...(v["egress-allow"]?.length ? { egressAllow: v["egress-allow"] } : {}),
+                ...(v.ephemeral ? { ephemeral: true } : {}),
+                ...(v["no-snapshot"] ? { noSnapshot: true } : {}),
+                ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
                 ...(v.tag?.length ? { tags } : {}),
                 ...(v["wait-setup"] ? { waitSetup: true } : {}),
                 ...(v["no-start"] ? { start: false } : {}),
@@ -2604,6 +2678,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const given = values({
         cpu: { type: "string" },
         memory: { type: "string" },
+        gpu: { type: "string" },
         reset: { type: "boolean" },
         "no-wake": { type: "boolean" },
         "wait-setup": { type: "boolean" },
@@ -2613,22 +2688,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const v = given.values
       const [sandboxName, extra] = given.positionals
       if (!sandboxName || extra !== undefined) {
-        throw fail(`usage: ${prog} resize NAME [--cpu N] [--memory M] [--reset] [--no-wake] [--wait-setup] [--no-open] [--json]`)
+        throw fail(`usage: ${prog} resize NAME [--cpu N] [--memory M] [--gpu SPEC] [--reset] [--no-wake] [--wait-setup] [--no-open] [--json]`)
       }
-      if (v.reset && (v.cpu !== undefined || v.memory !== undefined)) {
-        throw fail(`--reset returns ${sandboxName} to its profile's default size; leave out --cpu and --memory with it`)
+      if (v.reset && (v.cpu !== undefined || v.memory !== undefined || v.gpu !== undefined)) {
+        throw fail(`--reset returns ${sandboxName} to its profile's default size; leave out --cpu, --memory, and --gpu with it`)
       }
-      if (!v.reset && v.cpu === undefined && v.memory === undefined) {
-        throw fail(`give --cpu, --memory, or --reset to change ${sandboxName}'s size`)
+      if (!v.reset && v.cpu === undefined && v.memory === undefined && v.gpu === undefined) {
+        throw fail(`give --cpu, --memory, --gpu, or --reset to change ${sandboxName}'s size`)
       }
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
+      if (v.gpu !== undefined) {
+        try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
+      }
       const wake = !v["no-wake"]
       const resized = await quietly(v.json, () =>
         engine((e) =>
           e.resize(sandboxName, {
             ...(cpu !== undefined ? { cpu } : {}),
             ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+            ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
             ...(v.reset ? { reset: true } : {}),
             wake,
             ...(v["wait-setup"] ? { waitSetup: true } : {}),
@@ -2649,6 +2728,32 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       return 0
     }
+    case "dataset": {
+      const [sub, ...subRest] = rest
+      if (sub !== "push") throw fail(`usage: ${prog} dataset push LOCAL_DIR TARGET [--format rafs|raw] [--json]`)
+      const parsed = parseArgs({
+        args: subRest,
+        strict: true,
+        allowPositionals: true,
+        options: { format: { type: "string" }, json: { type: "boolean" } },
+      })
+      const [localDir, target, extra] = parsed.positionals
+      if (!localDir || !target || extra !== undefined) {
+        throw fail(`usage: ${prog} dataset push LOCAL_DIR TARGET [--format rafs|raw] [--json]`)
+      }
+      const rawFmt = parsed.values.format
+      if (rawFmt !== undefined && rawFmt !== "rafs" && rawFmt !== "raw") {
+        throw fail(`--format is "rafs" or "raw", not ${JSON.stringify(rawFmt)}`)
+      }
+      const modalOpts = target.trim().startsWith("modal-volume://") ? resolveModalDatasetOptions(profileName) : undefined
+      const pushed = await pushDatasetLocal(localDir, target, {
+        ...(rawFmt ? { format: rawFmt } : {}),
+        ...(modalOpts ? { modal: modalOpts } : {}),
+      })
+      if (parsed.values.json) printJson(pushed)
+      else console.log(`pushed ${pushed.localDir} -> ${pushed.uri} (${pushed.format})`)
+      return 0
+    }
     case "pair": {
       const v = values({ "no-open": { type: "boolean" } }).values
       await engine((e) => e.pair(name(), { open: !v["no-open"] }))
@@ -2661,13 +2766,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     }
     case "run": {
       const dashes = rest.indexOf("--")
-      const runUsage = `usage: ${prog} run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...`
-      const runOpts = { cwd: { type: "string" }, timeout: { type: "string" }, stdin: { type: "boolean" } } as const
+      const runUsage = `usage: ${prog} run NAME [--cwd DIR] [--timeout SECONDS] [--env K=V] [--user USER] [--stdin] -- COMMAND...`
+      const runOpts = { cwd: { type: "string" }, timeout: { type: "string" }, stdin: { type: "boolean" }, env: { type: "string", multiple: true }, user: { type: "string" } } as const
       let sandbox: string
       let words: string[]
       let cwd: string | undefined
       let timeoutSeconds: number | undefined
       let useStdin = false
+      let env: Record<string, string> | undefined
+      let user: string | undefined
       if (dashes >= 0) {
         const before = parseArgs({ args: rest.slice(0, dashes), options: runOpts, allowPositionals: true, strict: true })
         if (before.positionals.length !== 1) throw fail(runUsage)
@@ -2682,6 +2789,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             throw fail(`--timeout must be a positive number of seconds, not ${JSON.stringify(before.values.timeout)}`)
           }
           timeoutSeconds = parsedTimeout
+        }
+        if (before.values.env?.length) {
+          env = {}
+          for (const raw of before.values.env) {
+            const [k, val] = parseEnvFlag(raw)
+            env[k] = val
+          }
+          env = validateExecEnv(env)
+        }
+        if (before.values.user !== undefined) {
+          user = validateExecUser(before.values.user)
         }
       } else {
         if (rest[0]?.startsWith("-")) {
@@ -2708,6 +2826,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         e.run(sandbox, line, {
           ...(cwd !== undefined ? { cwd } : {}),
           ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(user !== undefined ? { user } : {}),
           ...(stdin !== undefined ? { stdin } : {}),
         }),
       )
@@ -2969,7 +3089,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       )
     }
     case "plan": {
-      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, "image-id": { type: "string" }, volume: { type: "string", multiple: true }, "s3-mount": { type: "string", multiple: true }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
       // Held to what `up` takes, so that a plan answers for the `up` with the same arguments.
       let tags: Record<string, string> | undefined
       try {
@@ -2979,7 +3099,39 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
-      const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}), ...(clone ? { clone } : {}) }))
+      const volumes = (v.volume ?? []).map((spec) => { try { return parseVolumeFlag(spec) } catch (cause) { throw fail(text(cause)) } })
+      const s3Mounts = (v["s3-mount"] ?? []).map((spec) => { try { return parseS3MountFlag(spec) } catch (cause) { throw fail(text(cause)) } })
+      if (v.gpu !== undefined) {
+        try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
+      }
+      let timeoutSeconds: number | undefined
+      if (v.timeout !== undefined) {
+        try { timeoutSeconds = parseDurationSeconds(v.timeout) } catch (cause) { throw fail(text(cause)) }
+      }
+      let idleMinutes: number | undefined
+      if (v["idle-minutes"] !== undefined) {
+        const parsed = Number(v["idle-minutes"].trim())
+        if (!v["idle-minutes"].trim() || !Number.isFinite(parsed) || parsed < 0) {
+          throw fail(`--idle-minutes must be 0 or greater (0 disables idle sleep), not ${JSON.stringify(v["idle-minutes"])}`)
+        }
+        idleMinutes = parsed
+      }
+      const plan = await engine((e) =>
+        e.plan(name(), {
+          ...(v.repo?.length ? { repo: v.repo[0]! } : {}),
+          ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}),
+          ...(clone ? { clone } : {}),
+          ...(v["image-id"] !== undefined ? { image: v["image-id"] } : {}),
+          ...(volumes.length ? { volumes } : {}),
+          ...(s3Mounts.length ? { s3Mounts } : {}),
+          ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+          ...(v.workdir !== undefined ? { workdir: v.workdir } : {}),
+          ...(v["block-network"] ? { blockNetwork: true } : {}),
+          ...(v["egress-allow"]?.length ? { egressAllow: v["egress-allow"] } : {}),
+        }),
+      )
       if (v.json) {
         console.log(JSON.stringify({ ...plan, ...(tags ? { tags } : {}) }, null, 2))
         return 0
@@ -2988,7 +3140,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const cloneNote = plan.guest.env.SBX_GIT_CLONE && plan.guest.env.SBX_GIT_CLONE !== "full" ? ` (clone: ${plan.guest.env.SBX_GIT_CLONE})` : ""
       console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}${cloneNote}`)
       if (tags) console.log(`  tags: ${Object.entries(tags).map(([key, value]) => `${key}=${value}`).join(", ")}`)
-      console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
+      const gpuNote = plan.resources.gpu ? `, GPU ${formatGpu(plan.resources)}` : ""
+      const idleNote = plan.resources.idleMinutes !== undefined ? `, idle ${plan.resources.idleMinutes === 0 ? "off" : `${plan.resources.idleMinutes} m`}` : ""
+      console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB${gpuNote}, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}${idleNote}`)
       const layers = plan.image.steps.map((s) => s.id).join(", ")
       console.log(
         plan.image.prebuilt !== undefined

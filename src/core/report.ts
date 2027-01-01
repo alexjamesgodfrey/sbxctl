@@ -7,7 +7,7 @@ import { gatewayUrls } from "../control/gateway.ts"
 import { providersOf, type ProfileConfig, type Root } from "./config.ts"
 import { extraRepos } from "./host.ts"
 import { publishedPorts, type ProfileSchedule } from "./plugin.ts"
-import { reportedResourcesOf, type SandboxResources } from "./resources.ts"
+import { parseGpu, reportedResourcesOf, type SandboxResources } from "./resources.ts"
 import type { Sandbox } from "./state.ts"
 import { tagsOf, type Tags } from "./tags.ts"
 import { nextCron, nextWake, scheduleOf } from "./wake.ts"
@@ -100,6 +100,10 @@ export interface SandboxReport {
   s3EnvironmentId: string | null
   /** Effective CPU and memory allocated to this sandbox, when known; omitted when unknown. */
   resources?: SandboxResources
+  /** True when created as an ephemeral / short-lived sandbox (hidden from default `ls`). */
+  ephemeral?: boolean
+  /** ISO 8601 expiry time for sandboxes created with `--ttl`, when set. */
+  expiresAt?: string | null
   /** Published port URLs served by the profile's gateway ([gateway]), when configured; omitted when none. */
   gateway?: Array<{ name: string; url: string }>
   /** How its start command ended the last time it ran ([start]): `exit` 0 is success, 124 with
@@ -148,7 +152,20 @@ const lastRunReport = (sandbox: Sandbox): SandboxReport["lastRun"] => {
 
 export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "gateway" | "settings">): SandboxReport => {
   const gateway = profile?.gateway ? gatewayUrls(profile.gateway, sandbox.name, publishedPorts(profile.settings, sandbox.kind)) : []
-  const resources = reportedResourcesOf(sandbox, profile ? { cpu: profile.settings.cpu, memoryMiB: profile.settings.memoryMiB } : undefined)
+  const defaultGpu = profile?.settings.gpu ? parseGpu(profile.settings.gpu) : null
+  const resources = reportedResourcesOf(
+    sandbox,
+    profile
+      ? {
+          cpu: profile.settings.cpu,
+          memoryMiB: profile.settings.memoryMiB,
+          ...(defaultGpu ? { gpu: defaultGpu.gpu, gpuCount: defaultGpu.gpuCount } : {}),
+        }
+      : undefined,
+  )
+  const ephemeral = sandbox.plugins.core?.ephemeral === true
+  const rawExpires = sandbox.plugins.core?.expires_at
+  const expiresAt = typeof rawExpires === "number" && Number.isFinite(rawExpires) && rawExpires > 0 ? iso(rawExpires) : null
   return {
     name: sandbox.name,
     profile: sandbox.profile,
@@ -167,6 +184,8 @@ export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "g
     tags: tagsOf(sandbox.plugins.core?.tags),
     s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
     ...(resources ? { resources } : {}),
+    ...(ephemeral ? { ephemeral: true } : {}),
+    ...(expiresAt !== null ? { expiresAt } : {}),
     ...(gateway.length ? { gateway } : {}),
     lastRun: lastRunReport(sandbox),
   }

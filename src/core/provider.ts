@@ -25,10 +25,15 @@ export interface CreateRequest {
   readonly spec: SandboxSpec
   readonly cpu: number
   readonly memoryMiB: number
+  readonly gpu?: string
   readonly timeoutSeconds: number
   readonly region?: string
   /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
   readonly reserveKey?: string
+  /** When true, skip exit snapshotting (ephemeral / no-snapshot sandboxes). */
+  readonly noSnapshot?: boolean
+  /** Mark this instance as ephemeral (no shared publishing locally, auto-reap on exit/expiry). */
+  readonly ephemeral?: boolean
   /** Optional lazy supplier of the compact gzip+base64 guest bundle (`encodeCompactPayload`),
    * allowing providers to deliver the bundle during `create` (e.g. warm-standby `--claim`)
    * without a separate post-create upload exec round-trip.
@@ -53,6 +58,7 @@ export interface PrepareRequest {
   readonly memoryMiB: number
   readonly timeoutSeconds: number
   readonly region?: string
+  readonly gpu?: string
   readonly reserveKey?: string
 }
 
@@ -67,6 +73,27 @@ export interface DirectTunnel {
   close(): void
 }
 
+/** Options for streaming file writes (`openFileWrite`). */
+export interface FileWriteOptions {
+  readonly mode?: string
+  readonly mkdir?: boolean
+  readonly user?: string
+  readonly timeoutSeconds?: number
+}
+
+/** Options for streaming file reads (`readFileStream`). */
+export interface FileReadStreamOptions {
+  readonly user?: string
+  readonly timeoutSeconds?: number
+}
+
+/** Streaming writable handle returned by `openFileWrite`. */
+export interface FileWriteStream {
+  write(chunk: Uint8Array): Promise<void>
+  close(): Promise<{ readonly size: number }>
+  abort(): Promise<void>
+}
+
 export interface ProviderInstance {
   readonly id: string
   /**
@@ -76,7 +103,11 @@ export interface ProviderInstance {
   readonly bundleDelivered?: boolean
   /** `onlyStream`: what `onStdout` was given is not wanted in the result too, which then has no
    * stdout. A provider may pass over it, and gives both. */
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void; onlyStream?: boolean; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
+  /** Optional streaming binary write handle (writes to a temp file and atomically renames on close). */
+  readonly openFileWrite?: (path: string, options?: FileWriteOptions) => Effect.Effect<FileWriteStream, SbxError>
+  /** Optional streaming binary read stream yielding raw file bytes. */
+  readonly readFileStream?: (path: string, options?: FileReadStreamOptions) => Effect.Effect<ReadableStream<Uint8Array>, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>
   readonly streamBoot?: (
@@ -188,7 +219,9 @@ export interface SandboxProviderShape {
     command: string,
     options?: {
       readonly timeoutSeconds?: number
-      readonly stdin?: string
+      readonly stdin?: string | Uint8Array
+      readonly env?: Readonly<Record<string, string>>
+      readonly user?: string
       readonly onStdout?: (text: string) => void
       /** As in `ProviderInstance.exec`. */
       readonly onlyStream?: boolean

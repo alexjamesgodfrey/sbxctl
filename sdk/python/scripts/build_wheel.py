@@ -7,8 +7,9 @@ import argparse
 import base64
 import hashlib
 import re
-import sys
+import tarfile
 import zipfile
+from io import BytesIO
 from pathlib import Path
 
 SDK_ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +30,40 @@ def _read_version() -> str:
     if not m:
         raise RuntimeError("could not find __version__ in _version.py")
     return m.group(1)
+
+
+def _read_dependencies() -> list[str]:
+    pyproject = SDK_ROOT / "pyproject.toml"
+    raw = pyproject.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        data = tomllib.loads(raw)
+        deps = data.get("project", {}).get("dependencies", [])
+        return [str(d) for d in deps]
+    except ModuleNotFoundError:
+        m = re.search(r'^dependencies\s*=\s*\[(.*?)\]', raw, re.M | re.S)
+        if not m:
+            return []
+        return re.findall(r'["\']([^"\']+)["\']', m.group(1))
+
+
+def _metadata_text(version: str) -> str:
+    readme_file = SDK_ROOT / "README.md"
+    readme_body = readme_file.read_text(encoding="utf-8") if readme_file.is_file() else ""
+    metadata_lines = [
+        "Metadata-Version: 2.1",
+        "Name: sbxctl",
+        f"Version: {version}",
+        "Summary: Python SDK for sbxctl: programmatic sandboxes, warm pools, snapshots, and remote functions",
+        "Requires-Python: >=3.10",
+        "License: MIT",
+        *(f"Requires-Dist: {dep}" for dep in _read_dependencies()),
+    ]
+    if readme_body:
+        metadata_lines.append("Description-Content-Type: text/markdown")
+        return "\n".join(metadata_lines) + "\n\n" + readme_body
+    return "\n".join(metadata_lines) + "\n"
 
 
 def _record_digest(data: bytes) -> str:
@@ -89,22 +124,7 @@ def build_wheel(
         bin_name = "sbx.exe" if "win" in resolved_tag else "sbx"
         add_bytes(zf, f"sbxctl/_bin/{bin_name}", binary_path.read_bytes(), mode=0o755)
 
-        readme_file = SDK_ROOT / "README.md"
-        readme_body = readme_file.read_text(encoding="utf-8") if readme_file.is_file() else ""
-        metadata_lines = [
-            "Metadata-Version: 2.1",
-            "Name: sbxctl",
-            f"Version: {version}",
-            "Summary: Python SDK for sbxctl: programmatic sandboxes, warm pools, snapshots, and remote functions",
-            "Requires-Python: >=3.10",
-            "License: MIT",
-        ]
-        if readme_body:
-            metadata_lines.append("Description-Content-Type: text/markdown")
-            metadata_text = "\n".join(metadata_lines) + "\n\n" + readme_body
-        else:
-            metadata_text = "\n".join(metadata_lines) + "\n"
-        add_bytes(zf, f"{dist_info}/METADATA", metadata_text.encode("utf-8"))
+        add_bytes(zf, f"{dist_info}/METADATA", _metadata_text(version).encode("utf-8"))
 
         tags = resolved_tag.split(".")
         wheel_meta = [
@@ -125,18 +145,62 @@ def build_wheel(
     return wheel_path
 
 
+def build_sdist(*, out_dir: Path | None = None) -> Path:
+    """Build a PEP 517 source distribution tarball (`sbxctl-<version>.tar.gz`)."""
+    version = _read_version()
+    dest_dir = out_dir or (SDK_ROOT / "dist")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    top = f"sbxctl-{version}"
+    sdist_path = dest_dir / f"{top}.tar.gz"
+
+    def add_tar_bytes(tf: tarfile.TarFile, relpath: str, data: bytes, mode: int = 0o644) -> None:
+        info = tarfile.TarInfo(name=f"{top}/{relpath}")
+        info.size = len(data)
+        info.mode = mode
+        info.mtime = 1767225600  # 2026-01-01T00:00:00Z
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        tf.addfile(info, BytesIO(data))
+
+    with tarfile.open(sdist_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        add_tar_bytes(tf, "PKG-INFO", _metadata_text(version).encode("utf-8"))
+        for fname in ("pyproject.toml", "README.md", "LICENSE"):
+            fpath = SDK_ROOT / fname
+            if fpath.is_file():
+                add_tar_bytes(tf, fname, fpath.read_bytes())
+        for path in sorted(SRC_PKG.rglob("*")):
+            if not path.is_file():
+                continue
+            if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
+                continue
+            rel = path.relative_to(SRC_PKG)
+            if rel.parts[0] == "_bin":
+                continue
+            add_tar_bytes(tf, f"src/sbxctl/{rel.as_posix()}", path.read_bytes())
+
+    return sdist_path
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build a platform wheel bundling an sbx executable")
+    parser = argparse.ArgumentParser(description="Build a platform wheel bundling an sbx executable, or an sdist tarball")
     parser.add_argument("--binary", type=Path, help="Path to compiled sbx binary (default: repo dist/sbx-<target>)")
     parser.add_argument("--target", choices=sorted(TARGET_PLATFORM_TAGS), help="sbx target name")
     parser.add_argument("--platform-tag", help="Explicit PEP 427 wheel platform tag")
+    parser.add_argument("--sdist", action="store_true", help="Build a PEP 517 source distribution tarball instead of a wheel")
     parser.add_argument("--out-dir", type=Path, help="Output directory (default: sdk/python/dist)")
     args = parser.parse_args(argv)
+
+    if args.sdist:
+        sdist = build_sdist(out_dir=args.out_dir)
+        print(sdist)
+        return 0
 
     binary = args.binary
     if binary is None:
         if not args.target:
-            parser.error("pass either --binary or --target")
+            parser.error("pass either --binary, --target, or --sdist")
         binary = REPO_ROOT / "dist" / f"sbx-{args.target}"
 
     wheel = build_wheel(

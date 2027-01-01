@@ -352,7 +352,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     return { objects, ...(ca ? { caCert: ca.caCert } : {}) }
   }
 
-  const egressOnlyPolicy = (pod: string, allow: ReadonlyArray<string>): KubeObject => ({
+  const egressOnlyPolicy = (pod: string, allow: ReadonlyArray<string>, opts?: { readonly blobCacheNamespace?: string }): KubeObject => ({
     apiVersion: "networking.k8s.io/v1",
     kind: "NetworkPolicy",
     metadata: meta(`${pod}-egress-only`, pod, "egress-only"),
@@ -361,6 +361,19 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
       policyTypes: ["Egress"],
       egress: [
         { to: [{ podSelector: { matchLabels: { [SANDBOX]: pod } } }] },
+        ...(opts?.blobCacheNamespace
+          ? [
+              {
+                to: [
+                  {
+                    namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": opts.blobCacheNamespace } },
+                    podSelector: { matchLabels: { [ROLE]: "blob-cache" } },
+                  },
+                ],
+                ports: [{ protocol: "TCP", port: 8081 }],
+              },
+            ]
+          : []),
         {
           to: [
             { ipBlock: { cidr: "172.20.0.10/32" } },
@@ -534,6 +547,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     readonly sandboxLabel?: string | null
     readonly stagingFor?: string
     readonly expires?: string
+    readonly ephemeral?: boolean
   }): KubeObject => {
     const role = opts.role ?? "sandbox"
     const sandboxLabel = opts.sandboxLabel === null ? null : (opts.sandboxLabel ?? opts.podName)
@@ -569,6 +583,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
       ...(opts.stagingFor ? { [STAGING_FOR]: opts.stagingFor } : {}),
       ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}),
       ...(opts.egressOnly ? { "sbxctl.dev/egress": "only" } : {}),
+      ...(opts.ephemeral ? { "sbxctl.dev/ephemeral": "true" } : {}),
     }
     return {
       apiVersion: "v1",

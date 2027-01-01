@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import { NameInUse, SandboxProvider, SbxError, type Capability, type ExecResult, type PluginCommand, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/index.ts"
+import { wrapExecArgv } from "../src/core/exec.ts"
 
 export interface LocalProviderOptions {
   readonly baseDir: string
@@ -38,7 +39,11 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
   const active = new Map<string, { id: string; sandboxName: string; fsDir: string; alive: boolean }>()
   const heldReservations = new Map<string, { id: string; by: string; slots: number; ready: number; expires: string; cpu: number; memoryMiB: number; image: string; warm?: boolean; key?: string }>()
 
-  const runShell = (fsDir: string, command: string, opts?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }): Effect.Effect<ExecResult, SbxError> => {
+  const runShell = (
+    fsDir: string,
+    command: string,
+    opts?: { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void },
+  ): Effect.Effect<ExecResult, SbxError> => {
     if (command.includes("cat /run/sbx/state")) {
       opts?.onStdout?.("S:ready\n")
       return Effect.succeed({ code: 0, stdout: "S:ready\n", stderr: "" })
@@ -49,13 +54,18 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
     if (command === "[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*") {
       return Effect.succeed({ code: 0, stdout: "", stderr: "" })
     }
-    if (command === "bash -s" && opts?.stdin?.includes("/run/sbx/")) {
+    if (command === "bash -s" && typeof opts?.stdin === "string" && opts.stdin.includes("/run/sbx/")) {
       opts?.onStdout?.("__SBX_UPLOADED__\n")
       return Effect.succeed({ code: 0, stdout: "__SBX_UPLOADED__\n", stderr: "" })
     }
 
     return Effect.callback<ExecResult, SbxError>((resume) => {
-      const child = spawn("bash", ["-c", command], { cwd: fsDir, stdio: ["pipe", "pipe", "pipe"] })
+      const argv = opts?.user ? wrapExecArgv(["bash", "-c", command], { user: opts.user, env: opts.env }) : ["bash", "-c", command]
+      const child = spawn(argv[0]!, argv.slice(1), {
+        cwd: fsDir,
+        env: opts?.env ? { ...process.env, ...opts.env } : process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      })
       let stdout = ""
       let stderr = ""
       let settled = false

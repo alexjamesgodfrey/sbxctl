@@ -6,9 +6,10 @@
 import { createHash, randomBytes } from "node:crypto"
 import { join } from "node:path"
 import { awsStateDir } from "../../core/aws-sigv4.ts"
+import { validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
 import { STATE_DIR } from "../../core/host.ts"
-import type { ExecResult, ImageSpec } from "../../core/plugin.ts"
-import { NameInUse, validateReserveKey, type CreateRequest, type ExitSnapshot, type PrepareRequest } from "../../core/provider.ts"
+import type { ExecResult, ImageSpec, S3MountSpec } from "../../core/plugin.ts"
+import { NameInUse, validateReserveKey, type CreateRequest, type ExitSnapshot, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type PrepareRequest } from "../../core/provider.ts"
 import { served, servedAdmin } from "../../core/served.ts"
 import { me } from "../../core/shared.ts"
 import { AgentUnavailableError, derivePodAgentToken, type AgentTarget } from "./agent-client.ts"
@@ -73,7 +74,7 @@ export const edgeNoProxy = (intercept: string | undefined): string[] =>
 
 export { restoreBlobKeys, type BlobCacheInfo, type BootStream, type DirectRestoreLayer, type SharedProxyInfo }
 
-type ExecOptions = { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean }
+type ExecOptions = { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void; onlyStream?: boolean }
 
 /** A running sandbox pod, as the provider's instance uses it. */
 export interface Running {
@@ -183,6 +184,22 @@ const podToRuntimeMeta = (podName: string, boot: string, found: KubeObject): Pod
     ...(hasCustomSidecars ? { hasCustomSidecars: true } : {}),
     ...(nfsAbi ? { nfsAbi } : {}),
   }
+}
+
+/** Resolve a Nitro `.rafs` object key for an `S3MountSpec`, returning null when none exists. */
+export const resolveNitroRafsKey = async (
+  mount: S3MountSpec,
+  hasObject: (bucket: string, key: string) => Promise<boolean>,
+): Promise<string | null> => {
+  if (mount.format === "raw") return null
+  if (mount.key) return mount.key
+  const prefix = (mount.prefix ?? "").replace(/^\/+|\/+$/g, "")
+  if (prefix.endsWith(".rafs")) return prefix
+  const candidates = prefix ? [`${prefix}/dataset.rafs`, `${prefix}.rafs`] : ["dataset.rafs"]
+  for (const key of candidates) {
+    if (await hasObject(mount.bucket, key)) return key
+  }
+  return null
 }
 
 export const createCluster = (config: NitroConfig, aws: AwsServices, images: ImageBuilder, transport: NitroTransport) => {
@@ -363,7 +380,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     )
   }
 
-  const kubectl = async (args: ReadonlyArray<string>, options: { input?: string; timeoutMs?: number; namespaced?: boolean; onStdout?: (text: string) => void; onlyStream?: boolean } = {}) => {
+  const kubectl = async (args: ReadonlyArray<string>, options: { input?: string | Uint8Array; timeoutMs?: number; namespaced?: boolean; onStdout?: (text: string) => void; onlyStream?: boolean } = {}) => {
     const done = await signedIn(
       (flags) =>
         transport.exec("kubectl", [...flags, ...(options.namespaced === false ? [] : ["-n", ns]), ...args], {
@@ -454,7 +471,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     podName: string,
     container: string,
     commandVec: ReadonlyArray<string>,
-    options: { timeoutMs: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean; maxRetries?: number },
+    options: { timeoutMs: number; stdin?: string | Uint8Array; onStdout?: (text: string) => void; onlyStream?: boolean; maxRetries?: number },
   ): Promise<ExecResult> => {
     const maxRetries = options.maxRetries ?? 5
     const execBackoffs = [25, 50, 100, 150, 200]
@@ -489,12 +506,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
   const execIn = async (podName: string, container: string, command: string, options: ExecOptions = {}, running?: Running): Promise<ExecResult> => {
     const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
-    const execOpts = { timeoutMs, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}) }
+    const env = validateExecEnv(options.env)
+    const user = validateExecUser(options.user)
+    const execOpts = {
+      timeoutMs,
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(env ? { env } : {}),
+      ...(user ? { user } : {}),
+      ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}),
+    }
     if (container === "sandbox") {
       const viaAgent = await sharedProxies.tryAgentExec(podName, ["bash", "-c", command], true, execOpts, running)
       if (viaAgent) return viaAgent
     }
-    return runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), "bash", "-c", command], execOpts)
+    const wrapped = wrapExecArgv(["bash", "-c", command], { ...(user ? { user } : {}), ...(env ? { env } : {}) })
+    return runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), ...wrapped], execOpts)
   }
 
   /** Instances whose agent is being tried (Infinity) or could not be used (until when it is not tried again). */
@@ -543,7 +569,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const parsed = parseInstanceId(id)
     if (!parsed) return null
     const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
-    const execOpts = { timeoutMs, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}) }
+    const env = validateExecEnv(options.env)
+    const user = validateExecUser(options.user)
+    const execOpts = {
+      timeoutMs,
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(env ? { env } : {}),
+      ...(user ? { user } : {}),
+      ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}),
+    }
     if (agentMayTake(id, parsed.pod, parsed.boot)) {
       const viaAgent = await sharedProxies.tryAgentExec(parsed.pod, ["bash", "-c", command], true, execOpts, { pod: parsed.pod, expectedBoot: parsed.boot }).catch((cause) => {
         // It answers null when the command certainly never ran. Anything else may have run it: not again.
@@ -553,8 +587,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (viaAgent) return viaAgent
     }
     if (!k8s?.exec) return null
+    const wrapped = wrapExecArgv(["bash", "-c", command], { ...(user ? { user } : {}), ...(env ? { env } : {}) })
     let emittedStdout = false
-    const res = await k8s.exec(parsed.pod, "sandbox", [...IN_SANDBOX, "bash", "-c", command], {
+    const res = await k8s.exec(parsed.pod, "sandbox", [...IN_SANDBOX, ...wrapped], {
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(options.onStdout ? { onStdout: (t) => { if (t.length > 0) emittedStdout = true; options.onStdout!(t) }, onlyStream: options.onlyStream === true } : {}),
       timeoutMs,
@@ -1505,6 +1540,64 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (sched) for (const candName of victims) sched.releaseStandbyLease(clusterKey, candName, pod)
     }
 
+    const resolveDatasetMountsJson = async (s3Mounts: ReadonlyArray<S3MountSpec> | undefined, lifetimeSeconds: number): Promise<string> => {
+      if (!s3Mounts?.length) return ""
+      if (!aws.hasS3Object || !aws.presignS3Get) {
+        throw fail("nitro .rafs dataset mounts require S3 HeadObject and presign support on this cluster")
+      }
+      if (!blobCacheInfo && allowOnly) {
+        throw fail(
+          "nitro .rafs dataset mounts with --block-network require the cluster blob-cache service (none found); omit --block-network or configure blob-cache",
+        )
+      }
+      const entries: Array<{ part: string; mount: string; target: string; cache_dir: string; url: string; fallback_url?: string }> = []
+      const urlTtl = Math.max(3600, lifetimeSeconds)
+      for (let i = 0; i < s3Mounts.length; i++) {
+        const m = s3Mounts[i]!
+        if (!m.readOnly) {
+          throw fail(`nitro .rafs dataset mounts are read-only (got readOnly=false for s3://${m.bucket}/${m.key ?? m.prefix ?? ""})`)
+        }
+        const rafsKey = await resolveNitroRafsKey(m, aws.hasS3Object)
+        if (!rafsKey) {
+          const targetUri = `s3://${m.bucket}${m.prefix ? `/${m.prefix}` : ""}`
+          throw fail(
+            `nitro S3 mounts require a .rafs image (none found for ${targetUri}): push one with \`sbx dataset push LOCAL_DIR ${targetUri} --format rafs\` or use --provider modal`,
+          )
+        }
+        const s3Url = await aws.presignS3Get(m.bucket, rafsKey, urlTtl)
+        if (!s3Url) {
+          throw fail(`could not presign s3://${m.bucket}/${rafsKey} for nitro .rafs mount; ensure direct AWS HTTP credentials are available`)
+        }
+        let mountUrl = s3Url
+        let fallbackUrl: string | undefined
+        if (blobCacheInfo) {
+          const cacheKey = `datasets/${m.bucket}/${rafsKey.replace(/^\/+/, "")}`
+          const getUrl = signBlobCacheUrl(blobCacheInfo, "GET", cacheKey, urlTtl)
+          const warmUrl = signBlobCacheUrl(blobCacheInfo, "WARM", cacheKey, urlTtl, s3Url)
+          const warmParsed = new URL(warmUrl)
+          const originExp = warmParsed.searchParams.get("exp") ?? ""
+          const originSig = warmParsed.searchParams.get("sig") ?? ""
+          mountUrl = `${getUrl}&origin=${encodeURIComponent(s3Url)}&origin_exp=${originExp}&origin_sig=${originSig}`
+          if (!allowOnly) fallbackUrl = s3Url
+          void fetch(warmUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ url: s3Url }),
+          }).catch(() => {})
+        }
+        entries.push({
+          part: `ds${i}`,
+          mount: `/run/sbx-lazy/ds${i}`,
+          target: m.mountPath,
+          cache_dir: `/tmp/sbx-ds-cache/ds${i}`,
+          url: mountUrl,
+          ...(fallbackUrl ? { fallback_url: fallbackUrl } : {}),
+        })
+      }
+      return JSON.stringify(entries)
+    }
+    const datasetMountsJson = await resolveDatasetMountsJson(spec.s3Mounts, lifetime)
+
     const placeholderAkid = flags.useSharedNodeProxy && edgeSidecar ? randomPlaceholderAkid() : undefined
     const effectiveEnv: Record<string, string> = placeholderAkid
       ? { ...spec.env, ...(spec.env.AWS_ACCESS_KEY_ID ? { AWS_ACCESS_KEY_ID: placeholderAkid } : {}) }
@@ -1662,7 +1755,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         cleanupRunningRef = metaToRunning(baseMeta)
 
         const snapToken = randomBytes(32).toString("hex")
-        const exitId = `${prepared.podName}-${boot}-exit`
+        const exitId = request.noSnapshot ? "" : `${prepared.podName}-${boot}-exit`
         const [stagedDirectRestoreJson, registeredProxies, bundleRes] = await Promise.all([
           directRestoreP,
           registerPodSessions({
@@ -1696,6 +1789,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
           directRestoreJson: stagedDirectRestoreJson,
+          ...(datasetMountsJson ? { datasetMountsJson } : {}),
           ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
           ...(bundleB64 ? { bundleB64 } : {}),
           env: effectiveEnv,
@@ -1898,6 +1992,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const coldPod = coldAgentPodSpec({
         podName: pod, boot, image, arch, cpu: request.cpu, memoryMiB: request.memoryMiB, lifetimeSeconds: request.timeoutSeconds, diskMode,
         ...(legacyDisk ? { legacyDisk } : {}), ...(reserveKey ? { reserveKey } : {}), ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
+        ...(request.ephemeral ? { ephemeral: true, expires: new Date(Date.now() + request.timeoutSeconds * 1000).toISOString() } : {}),
         agentNonce, podTokenHash, snapshotSvcIp: sharedProxyInfo.snapshotSvcIp, hasCustomSidecars, ...(allowOnly ? { egressOnly: true } : {}), ...(claimedHoldNode ? { claimedHoldNode } : {}), ...(localityAffinity ? { localityAffinity } : {}),
       })
 
@@ -1910,7 +2005,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         settled(holdNodeHasHeadroom || !releaseHoldP ? createPod(coldPod, true) : releaseHoldP.then(() => createPod(coldPod, true))),
         Promise.all(companionServices.map((svc) => k8s.createOrApply(svc))),
         customObjs.some((o) => o.kind === "Pod") ? k8s.createOrApply(fence(pod, allowOnly)) : Promise.resolve(null),
-        allowOnly ? k8s.createOrApply(egressOnlyPolicy(pod, spec.outbound?.allow ?? [])) : Promise.resolve(null),
+        allowOnly
+          ? k8s.createOrApply(
+              egressOnlyPolicy(
+                pod,
+                spec.outbound?.allow ?? [],
+                blobCacheInfo ? { blobCacheNamespace: sharedProxyInfo.systemNamespace ?? systemNs } : undefined,
+              ),
+            )
+          : Promise.resolve(null),
         Promise.all([...secretPromises.values()]),
         ...(holdNodeHasHeadroom && releaseHoldP ? [releaseHoldP] : []),
       ])
@@ -1932,7 +2035,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       cleanupRunningRef = metaToRunning(baseMeta, { companions: companionPodNames, ...(legacyDisk ? { legacyDisk } : {}) })
 
       const snapToken = randomBytes(32).toString("hex")
-      const exitId = `${pod}-${boot}-exit`
+      const exitId = request.noSnapshot ? "" : `${pod}-${boot}-exit`
       const [coldDirectRestoreJson, registeredProxies, bundleRes] = await Promise.all([
         buildDirectRestoreForNode(scheduledNode),
         registerPodSessions({ podName: pod, podUid, podIp, nodeName: scheduledNode, snapToken, exitId, registerSnapshot: true, registerNode: useSharedNode }),
@@ -1988,6 +2091,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         diskMode, diskGib: config.diskGiB, exitId, restoreCompression: restore?.compression ?? "",
         restoreJson: restoreParts.restoreJson, restoreMetaJson: restoreParts.restoreMetaJson, timeoutSeconds: request.timeoutSeconds,
         token: snapToken, directRestoreJson: coldDirectRestoreJson,
+        ...(datasetMountsJson ? { datasetMountsJson } : {}),
         ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}), ...(bundleB64 ? { bundleB64 } : {}),
         env: claimEnv, command: request.command,
       })
@@ -2298,8 +2402,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
   }
 
+  const openFileWrite = async (running: Running, filePath: string, opts?: FileWriteOptions): Promise<FileWriteStream | null> =>
+    sharedProxies.tryAgentOpenFileWrite(running.pod, filePath, opts, running)
+
+  const readFileStream = async (running: Running, filePath: string, opts?: FileReadStreamOptions): Promise<ReadableStream<Uint8Array> | null> =>
+    sharedProxies.tryAgentReadFileStream(running.pod, filePath, opts, running)
+
   return {
-    prepare, create, find, alive,
+    prepare, create, find, alive, openFileWrite, readFileStream,
     snapshot: (r: Running) => runSnapshotCommand(r, false),
     stopAndSnapshot: (r: Running) => runSnapshotCommand(r, true),
     stop, removeDisk, exitSnapshot, discardExitSnapshot, deleteSnapshot, validateRestoreSnapshot, rollbackInPlace,

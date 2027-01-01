@@ -201,7 +201,7 @@ const REFUSED = /may not use|not for this profile|lacks |this profile takes|is n
 const BARE = new Set(["profile add", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team set", "team unset", "team history"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
-const INTERNAL = new Set(["_records", "_instance", "_provider"])
+const INTERNAL = new Set(["_records", "_instance", "_provider", "_image"])
 /** What a command of a client may not carry: where it runs is the request's to say. */
 const PROFILE_FLAG = /^(-p|--profile)(=|$)/
 
@@ -232,10 +232,10 @@ export const ownResize = (words: ReadonlyArray<string>, sandbox: string): boolea
   const named: string[] = []
   for (let i = 1; i < words.length; i++) {
     const word = words[i]!
-    if (word === "--cpu" || word === "--memory") {
+    if (word === "--cpu" || word === "--memory" || word === "--gpu") {
       if (words[i + 1] === undefined || words[i + 1] === "") return false
       i++
-    } else if (word.startsWith("--cpu=") || word.startsWith("--memory=")) {
+    } else if (word.startsWith("--cpu=") || word.startsWith("--memory=") || word.startsWith("--gpu=")) {
       if (!word.slice(word.indexOf("=") + 1)) return false
     } else if (word === "--reset" || word === "--no-wake" || word === "--wait-setup" || word === "--no-open" || word === "--json") continue
     else if (word.startsWith("-")) return false
@@ -251,7 +251,7 @@ export const ownResize = (words: ReadonlyArray<string>, sandbox: string): boolea
  * spawned, never another (engine.ts, sandboxCallerCanManage). Null: allowed; else why not.
  */
 const CHILD_OPTIONS: Readonly<Record<string, { readonly flags: ReadonlySet<string>; readonly valued: ReadonlySet<string> }>> = {
-  run: { flags: new Set(["--stdin"]), valued: new Set(["--cwd", "--timeout"]) },
+  run: { flags: new Set(["--stdin"]), valued: new Set(["--cwd", "--timeout", "--env", "--user"]) },
   sleep: { flags: new Set(["--json"]), valued: new Set() },
   up: { flags: new Set(["--no-open", "--json", "--wait-setup"]), valued: new Set() },
 }
@@ -2882,6 +2882,92 @@ export const serve = (options: ServeOptions) => {
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(whole, upgrade, client)
     if (gated !== "not-mine") return gated
+    if (path === "/v1/files") {
+      if (changing && sandboxes) {
+        need = await fresh(await current(need))
+        const refusedFiles = nobody()
+        if (refusedFiles) return refusedFiles
+      }
+      if (request.method !== "GET" && request.method !== "PUT") return json({ error: `${request.method} /v1/files: GET or PUT only` }, 405)
+      const bearerFiles = /^Bearer\s+(\S+)$/i.exec(whole.headers.get("authorization") ?? "")?.[1] ?? ""
+      const reqProfile = url.searchParams.get("profile") || undefined
+      const providerParam = url.searchParams.get("provider") || undefined
+      let who: Caller
+      let extraEnv: Record<string, string> | undefined
+      if (bearerFiles.startsWith("v1.")) {
+        const claims = verifySandboxToken(bearerFiles, getSigningKey())
+        if (!claims) throw new Refused(401, "this sandbox's token is not good here (it ran out, or another control plane signed it): the sandbox gets a new one when it wakes")
+        if (claims.use) throw new Refused(403, `a token for the ${claims.use} runs no commands: the sandbox uses its own (/run/sbx/token)`)
+        const profile = now.profiles.get(claims.profile)
+        if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+        if (reqProfile && reqProfile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} accesses files in its own profile only`)
+        const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
+        if (why) throw new Refused(403, `${claims.sandbox} runs nothing here any more: ${why}`)
+        if ((profile.settings.maxDepth ?? 0) <= 0) throw new Refused(403, `a sandbox may not access /v1/files when [sandbox] max_depth = 0 for profile ${profile.name}`)
+        if (providerParam) throw new Refused(400, "a sandbox's file request names no provider")
+        who = { profile, identity: null, person: {} }
+        extraEnv = {
+          SBX_SERVED: "1",
+          SBX_USER: claims.owner ?? "",
+          SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }),
+        }
+      } else {
+        who = await caller(whole, reqProfile)
+      }
+      if (!inProcess) return json({ error: "streaming /v1/files requires the in-process control-plane engine" }, 501)
+      const name = (url.searchParams.get("name") ?? url.searchParams.get("sandbox") ?? "").trim()
+      const filePath = url.searchParams.get("path") ?? ""
+      if (!name || !filePath) throw new Refused(400, "query parameters name and path are required")
+      const userParam = url.searchParams.get("user") || undefined
+      const timeoutRaw = url.searchParams.get("timeout")
+      const timeoutSeconds = timeoutRaw !== null && timeoutRaw !== "" ? Number(timeoutRaw) : undefined
+      if (timeoutSeconds !== undefined && (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0)) {
+        throw new Refused(400, "timeout must be a positive number of seconds")
+      }
+      const fileError = (cause: unknown): never => {
+        if (cause instanceof Refused) throw cause
+        const message = text(cause)
+        if (/no such file|not found|no sandbox|does not exist/i.test(message)) throw new Refused(404, message)
+        if (/may only manage itself or its descendants|not allowed|forbidden/i.test(message)) throw new Refused(403, message)
+        if (/is a directory|must be octal|required|invalid/i.test(message)) throw new Refused(400, message)
+        throw new Refused(500, message)
+      }
+      if (request.method === "PUT") {
+        const modeParam = url.searchParams.get("mode") || undefined
+        const mkdirRaw = url.searchParams.get("mkdir")
+        const mkdir = mkdirRaw === null || mkdirRaw === "" ? true : mkdirRaw !== "false" && mkdirRaw !== "0"
+        const bodyStream = whole.body ?? new ReadableStream<Uint8Array>({ start: (c) => c.close() })
+        try {
+          const res = await inProcess.writeFileFromStream(who, name, filePath, bodyStream, {
+            ...(providerParam ? { provider: providerParam } : {}),
+            ...(userParam ? { user: userParam } : {}),
+            ...(modeParam ? { mode: modeParam } : {}),
+            mkdir,
+            ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+            ...(extraEnv ? { extraEnv } : {}),
+            signal: whole.signal,
+          })
+          return json({ ok: true, path: filePath, size: res.size })
+        } catch (cause) {
+          return fileError(cause)
+        }
+      }
+      try {
+        const stream = await inProcess.readFileAsStream(who, name, filePath, {
+          ...(providerParam ? { provider: providerParam } : {}),
+          ...(userParam ? { user: userParam } : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(extraEnv ? { extraEnv } : {}),
+          signal: whole.signal,
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream", "x-content-type-options": "nosniff" },
+        })
+      } catch (cause) {
+        return fileError(cause)
+      }
+    }
     if ((lengthOf(whole) ?? 0) > MOST_HELD) throw new TooLarge()
     // Not a sandbox's address after all.
     if (changing && sandboxes) {

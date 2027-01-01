@@ -209,7 +209,16 @@ const LAST_RUN: JsonSchema = open(
 const NAMED_URL: JsonSchema = open({ name: str("what it is: a port's name, t3, rex ..."), url: str("its address") }, ["name", "url"])
 
 /** CPU and memory of a sandbox. */
-const RESOURCES: JsonSchema = open({ cpu: num("vCPUs"), memoryMiB: int("memory in MiB") }, ["cpu", "memoryMiB"], "its CPU and memory")
+const RESOURCES: JsonSchema = open(
+  {
+    cpu: num("vCPUs"),
+    memoryMiB: int("memory in MiB"),
+    gpu: str("GPU type, when allocated (e.g. T4, A100)"),
+    gpuCount: int("number of GPUs, when allocated"),
+  },
+  ["cpu", "memoryMiB"],
+  "its CPU, memory, and optional GPU",
+)
 
 /** A sandbox as `sbx ls --json` prints it (report.ts, SandboxReport). */
 const SANDBOX: JsonSchema = open(
@@ -407,7 +416,19 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       branch: "the branch to check out in a new one",
       clone: "how repos are cloned (`full`, `thin`, or `blobless`): `thin` clones only the current state of the target branch (`--depth=1 --single-branch --no-tags`) without background unshallowing, fetching history/tags/branches lazily on demand",
       snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
+      imageId: "boot a brand-new sandbox from a prebuilt image ID",
+      volume: "attach a named volume (`NAME:MOUNT_PATH[:ro|rw][:subPath=DIR]`)",
+      s3Mount: "attach an S3 bucket/prefix or `.rafs` dataset (`s3://BUCKET[/PREFIX]:MOUNT_PATH[:ro|rw][:format=auto|rafs|raw][:secret=NAME]`)",
       reserveKey: "target a keyed nitro reservation (only claim standby pods matching this key)",
+      gpu: "GPU accelerator spec (e.g. `T4`, `A100:2`, or `none` to clear profile default); requires provider capability `gpu`",
+      timeout: "per-sandbox lifetime timeout override (e.g. `30m`, `2h`, `90s`); allowed to increase or decrease unless `sandbox.timeout_hours` is locked",
+      idleMinutes: "per-sandbox idle sleep timeout in minutes (`0` disables idle sleep); allowed to increase or decrease unless `idle_minutes` is locked",
+      workdir: "working directory on sandbox creation (absolute path without `..`, whitespace, or NUL); refused if `sandbox.workdir` is locked",
+      blockNetwork: "block all outbound network traffic (tightening-only; cannot combine with non-empty `egressAllow`; refused if `egress.allow` is locked)",
+      egressAllow: "restrict outbound traffic to these domains or CIDRs (tightening-only subset when profile restricts egress; refused if `egress.allow` is locked)",
+      ephemeral: "skip exit snapshots, hide from default `ls`, and auto-reap on exit",
+      noSnapshot: "disable exit snapshotting (refuses `sleep`)",
+      ttl: "maximum lifetime before auto-reaping (e.g. `30m`, `2h`, `90s`)",
       provider: P.provider,
       tag: "tags to set on it, each KEY=VALUE, as `tag` sets them (new or not)",
       waitSetup: P.waitSetup,
@@ -441,6 +462,20 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     },
     output: open({ removed: strings("the sandboxes removed") }, ["removed"]),
     effect: "destroy",
+    openWorld: true,
+    long: true,
+  },
+  "dataset push": {
+    title: "Push a local dataset directory to S3 or a Modal Volume",
+    params: {
+      local_dir: "path to the local directory to upload",
+      target: "`s3://BUCKET[/PREFIX]` or `modal-volume://NAME[/PREFIX]`",
+      format: "`raw` (default for prefixes) or `rafs` (packs a lazy `.rafs` image for Nitro with `sbx-nfs`/`nydus-image`/`mkfs.rafs`)",
+    },
+    output: open(
+      { localDir: str("local directory pushed"), target: str("requested target URI"), format: str("raw or rafs"), uri: str("final uploaded URI"), fileCount: int("number of uploaded files, when known") },
+      ["localDir", "target", "format", "uri"],
+    ),
     openWorld: true,
     long: true,
   },
@@ -511,9 +546,9 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     long: true,
   },
   resize: {
-    title: "Change a sandbox's CPU or memory",
+    title: "Change a sandbox's CPU, memory, or GPU",
     more: "Pre-stages compute/resources while the sandbox is still running, then snapshots, sleeps, and wakes that snapshot at the new size. Stops running processes during the swap and bills at the new size: run when the person asks.",
-    params: { name: P.name, reset: "return to the profile's default CPU and memory", noWake: "save the new size and leave it asleep afterwards", waitSetup: P.waitSetup },
+    params: { name: P.name, gpu: "GPU accelerator spec (e.g. `T4`, `A100:2`, or `none` to remove); requires provider capability `gpu`", reset: "return to the profile's default CPU, memory, and GPU", noWake: "save the new size and leave it asleep afterwards", waitSetup: P.waitSetup },
     stdin: { cpu: STDIN.cpu, memory: STDIN.memory },
     output: open(
       {
@@ -538,6 +573,8 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     params: {
       tag: "only those that have each of these tags: KEY (any value), or KEY=VALUE",
       local: "do not ask the providers first: what this machine last saw",
+      ephemeral: "show only ephemeral sandboxes (hidden by default)",
+      all: "show both regular and ephemeral sandboxes",
     },
     output: open(
       {
@@ -605,7 +642,22 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   plan: {
     title: "What a sandbox would be made of",
     more: "Creates nothing, and the sandbox need not exist.",
-    params: { name: P.name, repo: "the repos, as for up: the first its main one", clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up", tag: "the tags `up` would set, each KEY=VALUE", provider: P.provider },
+    params: {
+      name: P.name,
+      repo: "the repos, as for up: the first its main one",
+      clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up",
+      imageId: "prebuilt image ID, as for up",
+      volume: "named volume mount spec, as for up",
+      s3Mount: "S3/.rafs mount spec, as for up",
+      gpu: "GPU accelerator spec, as for up",
+      timeout: "lifetime timeout override, as for up",
+      idleMinutes: "idle sleep timeout in minutes, as for up",
+      workdir: "working directory on creation, as for up",
+      blockNetwork: "block all outbound network traffic, as for up",
+      egressAllow: "restrict outbound traffic to these domains or CIDRs, as for up",
+      tag: "the tags `up` would set, each KEY=VALUE",
+      provider: P.provider,
+    },
     output: open(
       {
         sandbox: str("the sandbox"),
@@ -623,7 +675,16 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
           ["base", "steps"],
         ),
         resources: open(
-          { cpu: num("CPUs"), memoryMiB: num("memory, MiB"), timeoutHours: num("how long it may run at most"), lifetimeLimit: bool("false: the provider has no limit, and timeoutHours applies to nothing"), region: str("where it runs") },
+          {
+            cpu: num("CPUs"),
+            memoryMiB: num("memory, MiB"),
+            timeoutHours: num("how long it may run at most"),
+            lifetimeLimit: bool("false: the provider has no limit, and timeoutHours applies to nothing"),
+            idleMinutes: num("per-sandbox idle sleep timeout override in minutes, when set"),
+            gpu: str("GPU type, when allocated"),
+            gpuCount: int("number of GPUs, when allocated"),
+            region: str("where it runs"),
+          },
           ["cpu", "memoryMiB", "timeoutHours", "lifetimeLimit"],
         ),
         spec: open(
@@ -654,11 +715,13 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   run: {
     title: "Run a command in a sandbox",
-    more: "Runs as root. The sandbox has to be awake (`up` wakes it). The answer's `exit` is the command's own exit status. It gives up after 600 seconds unless `timeout` says otherwise: start long jobs in the background there.",
+    more: "Runs as root unless `user` says otherwise. The sandbox has to be awake (`up` wakes it). The answer's `exit` is the command's own exit status. It gives up after 600 seconds unless `timeout` says otherwise: start long jobs in the background there.",
     params: {
       name: P.name,
       cwd: "the directory to start in; without it, the repo's (/work/<repo>)",
       timeout: "seconds before giving up (default 600)",
+      env: "environment variable entries as KEY=VALUE (may be repeated)",
+      user: "user, uid, user:group, or uid:gid to run the command as (default root)",
       command: "the command: one string is run by the sandbox's shell (`bash -lc`), a list is the program and its arguments",
     },
     output: PRINTED("the command's own exit status", "what it printed on stdout"),

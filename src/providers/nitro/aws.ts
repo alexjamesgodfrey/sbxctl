@@ -54,6 +54,7 @@ export interface AwsServices {
   readonly ecrLoginPassword: () => Promise<string>
   readonly snapshotBucket: () => Promise<string>
   readonly hasBucket: (bucket: string) => Promise<boolean>
+  readonly hasS3Object?: (bucket: string, key: string) => Promise<boolean>
   readonly readSnapshotManifest: (bucket: string, id: string, options?: { readonly bypassCache?: boolean; readonly maxAgeMs?: number }) => Promise<SnapshotManifest | null>
   readonly presignS3Get?: (bucket: string, key: string, expiresSeconds?: number) => Promise<string | null>
   readonly deleteS3Snapshot: (bucket: string, id: string) => Promise<void>
@@ -610,6 +611,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     ecrLoginPassword,
     snapshotBucket: async () => config.snapshotBucket ?? `${config.prefix}-snapshots-${(await accountId()).account}-${config.region}`,
     hasBucket: (bucket) => s3HeadLike(s3Url(bucket), ["s3api", "head-bucket", "--bucket", bucket]),
+    hasS3Object: (bucket, key) => s3HeadLike(s3Url(bucket, key), ["s3api", "head-object", "--bucket", bucket, "--key", key]),
     readSnapshotManifest,
     presignS3Get: async (bucket, key, expiresSeconds = 300) => {
       const creds = canHttp() ? await loadCredentials(false).catch(() => null) : null

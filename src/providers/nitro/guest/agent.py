@@ -61,6 +61,62 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 SNAP_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 BOOT_FLAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 EXPORT_LINE_RE = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z")
+USER_SPEC_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,63})?\Z")
+_EXEC_AS_USER_PY = (
+    "import base64, grp, json, os, pwd, shutil, sys\n"
+    "cfg = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))\n"
+    "orig_path = os.environ.get('PATH')\n"
+    "parts = cfg['user'].split(':', 1)\n"
+    "u_part, g_part = parts[0], (parts[1] if len(parts) > 1 else None)\n"
+    "pw = None\n"
+    "try:\n"
+    "    uid = int(u_part)\n"
+    "    try: pw = pwd.getpwuid(uid)\n"
+    "    except KeyError: pw = None\n"
+    "except ValueError:\n"
+    "    try: pw = pwd.getpwnam(u_part)\n"
+    "    except KeyError:\n"
+    "        sys.stderr.write(f'sbx: unknown user: {u_part}\\n'); sys.exit(126)\n"
+    "    uid = pw.pw_uid\n"
+    "if g_part is not None:\n"
+    "    try: gid = int(g_part)\n"
+    "    except ValueError:\n"
+    "        try: gid = grp.getgrnam(g_part).gr_gid\n"
+    "        except KeyError:\n"
+    "            sys.stderr.write(f'sbx: unknown group: {g_part}\\n'); sys.exit(126)\n"
+    "elif pw is not None:\n"
+    "    gid = pw.pw_gid\n"
+    "else:\n"
+    "    gid = uid\n"
+    "if uid < 0 or gid < 0:\n"
+    "    sys.stderr.write(f\"sbx: invalid negative uid/gid for user {cfg['user']}\\n\"); sys.exit(126)\n"
+    "if os.geteuid() == 0:\n"
+    "    if g_part is not None or pw is None:\n"
+    "        os.setgroups([gid])\n"
+    "    else:\n"
+    "        try: os.initgroups(pw.pw_name, gid)\n"
+    "        except OSError: os.setgroups([gid])\n"
+    "    os.setgid(gid)\n"
+    "    os.setuid(uid)\n"
+    "elif uid != os.getuid() or (g_part is not None and gid != os.getgid()):\n"
+    "    sys.stderr.write(f\"sbx: cannot switch to user {cfg['user']} without root privileges\\n\"); sys.exit(126)\n"
+    "env = dict(os.environ)\n"
+    "if pw is not None:\n"
+    "    env['USER'] = pw.pw_name\n"
+    "    env['LOGNAME'] = pw.pw_name\n"
+    "    env['HOME'] = pw.pw_dir\n"
+    "else:\n"
+    "    env.pop('USER', None)\n"
+    "    env.pop('LOGNAME', None)\n"
+    "    env['HOME'] = '/'\n"
+    "for k, v in (cfg.get('env') or {}).items():\n"
+    "    env[k] = v\n"
+    "if cfg.get('cwd'):\n"
+    "    os.chdir(cfg['cwd'])\n"
+    "argv = cfg['cmd']\n"
+    "exe = shutil.which(argv[0], path=orig_path) if argv and os.sep not in argv[0] else argv[0]\n"
+    "os.execvpe(exe or argv[0], argv, env)\n"
+)
 INTERNAL_SBX_ENV_KEYS = frozenset({
     "SBX_RUN_DIR", "SBX_NITRO_DIR", "SBX_SNAPSHOT_DIR",
     "SBX_ROOT_DIR", "SBX_DISK_DIR", "SBX_RUNTIME_DIR", "SBX_STREAM_FD",
@@ -687,7 +743,11 @@ def stage_claim_payload(payload: dict, run_dir: str) -> tuple[dict[str, object],
         ("restore-meta.json", str(payload.get("restoreMetaJson") or "")),
         ("timeout-seconds", str(payload.get("timeoutSeconds") if payload.get("timeoutSeconds") is not None else 0)),
     ]
-    snap_fields = [("token", str(payload.get("token") or "")), ("direct-restore.json", str(payload.get("directRestoreJson") or ""))]
+    snap_fields = [
+        ("token", str(payload.get("token") or "")),
+        ("direct-restore.json", str(payload.get("directRestoreJson") or "")),
+        ("dataset-mounts.json", str(payload.get("datasetMountsJson") or "")),
+    ]
     cached_env, env_sh = _build_env_artifacts(payload.get("env"), strict=False)
     cmd = payload.get("command") or []
     cmd = cmd if isinstance(cmd, list) else []
@@ -894,6 +954,12 @@ class SbxAgent:
                         break
                 elif method == "POST" and path == "/v1/exec":
                     if not await self._handle_exec(raw_body, reader, writer):
+                        break
+                elif method == "PUT" and path == "/v1/files":
+                    if not await self._handle_file_put(headers, qs, reader, writer):
+                        break
+                elif method == "GET" and path == "/v1/files":
+                    if not await self._handle_file_get(qs, writer):
                         break
                 elif method == "GET" and path == "/v1/tunnel":
                     await self._handle_tunnel(head, qs, reader, writer)
@@ -1326,6 +1392,10 @@ class SbxAgent:
             req_env = body.get("env") or {}
             if not isinstance(req_env, dict):
                 raise ValueError("env must be object")
+            req_user = body.get("user")
+            if req_user is not None:
+                if not isinstance(req_user, str) or not USER_SPEC_RE.fullmatch(req_user):
+                    raise ValueError(f"invalid user: {req_user!r}")
             cwd = body.get("cwd")
             if cwd is not None and not isinstance(cwd, str):
                 raise ValueError("cwd must be string")
@@ -1350,11 +1420,22 @@ class SbxAgent:
                     return False
                 await asyncio.sleep(0.01)
 
+        clean_req_env = {k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")}
         child_env = _clean_child_env()
         child_env.update(self._effective_claim_env())
-        child_env.update({k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")})
+        if req_user is None:
+            child_env.update(clean_req_env)
 
-        if use_chroot:
+        if req_user is not None:
+            wrap_cfg = {"user": req_user, "cmd": list(cmd), "env": clean_req_env, **({"cwd": cwd} if cwd else {})}
+            wrap_b64 = base64.b64encode(_j(wrap_cfg).encode("utf-8")).decode("ascii")
+            inner = ["python3", "-I", "-c", _EXEC_AS_USER_PY, wrap_b64]
+            if use_chroot:
+                _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
+                proc_cwd = None
+            else:
+                argv, proc_cwd = inner, None
+        elif use_chroot:
             inner = ["sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, *cmd] if cwd else list(cmd)
             _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
             proc_cwd = None
@@ -1505,6 +1586,340 @@ class SbxAgent:
             await send_chunk(writer, (_j(final_obj) + "\n").encode("utf-8"))
             await send_final_chunk(writer)
         return keep_alive and not writer.is_closing()
+
+    async def _handle_file_put(
+        self,
+        headers: list[tuple[str, str]],
+        qs: dict[str, list[str]],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> bool:
+        path = (qs.get("path") or [""])[0]
+        if not path or "\x00" in path:
+            await send_json(writer, 400, "Bad Request", {"error": "invalid path"}, close=True)
+            return False
+        mode_s = (qs.get("mode") or [""])[0]
+        if mode_s and not re.fullmatch(r"[0-7]{3,4}", mode_s):
+            await send_json(writer, 400, "Bad Request", {"error": f"invalid mode: {mode_s!r}"}, close=True)
+            return False
+        mkdir_flag = (qs.get("mkdir") or ["1"])[0] not in ("0", "false", "no")
+        req_user = (qs.get("user") or [None])[0]
+        if req_user is not None and not USER_SPEC_RE.fullmatch(req_user):
+            await send_json(writer, 400, "Bad Request", {"error": f"invalid user: {req_user!r}"}, close=True)
+            return False
+        upload_op = (qs.get("op") or [""])[0]
+        upload_id = (qs.get("uploadId") or [""])[0]
+        if upload_op:
+            if upload_op not in ("append", "commit", "abort") or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", upload_id):
+                await send_json(writer, 400, "Bad Request", {"error": "invalid upload op or uploadId"}, close=True)
+                return False
+            tmp_path = f"{path}.sbx-tmp-{upload_id}"
+            raw_tes = get_headers(headers, "Transfer-Encoding")
+            cl_vals = [v.strip() for v in get_headers(headers, "Content-Length")]
+            has_te = bool(raw_tes)
+            if len(raw_tes) > 1 or (has_te and raw_tes[0].strip().lower() != "chunked") or (has_te and cl_vals):
+                await send_json(writer, 400, "Bad Request", {"error": "unsupported framing headers"}, close=True)
+                return False
+            op_py = (
+                "import json, os, sys\n"
+                "cfg = json.loads(sys.argv[1])\n"
+                "op, p, tmp = cfg['op'], cfg['path'], cfg['tmp']\n"
+                "if op == 'abort':\n"
+                "    try: os.unlink(tmp)\n"
+                "    except OSError: pass\n"
+                "    sys.stdout.write('0')\n"
+                "elif op == 'commit':\n"
+                "    if cfg.get('mode'):\n"
+                "        os.chmod(tmp, int(cfg['mode'], 8))\n"
+                "    st = os.stat(tmp)\n"
+                "    os.replace(tmp, p)\n"
+                "    sys.stdout.write(str(st.st_size))\n"
+                "else:\n"
+                "    if cfg.get('mkdir'):\n"
+                "        d = os.path.dirname(p)\n"
+                "        if d: os.makedirs(d, exist_ok=True)\n"
+                "    total = 0\n"
+                "    with open(tmp, 'ab') as f:\n"
+                "        while True:\n"
+                "            chunk = sys.stdin.buffer.read(65536)\n"
+                "            if not chunk: break\n"
+                "            f.write(chunk); total += len(chunk)\n"
+                "    sys.stdout.write(str(total))\n"
+            )
+            cfg_json = _j({"op": upload_op, "path": path, "tmp": tmp_path, "mkdir": mkdir_flag, "mode": mode_s or None})
+            if req_user is not None:
+                wrap_cfg = {"user": req_user, "cmd": ["python3", "-I", "-c", op_py, cfg_json], "env": {}}
+                wrap_b64 = base64.b64encode(_j(wrap_cfg).encode("utf-8")).decode("ascii")
+                inner = ["python3", "-I", "-c", _EXEC_AS_USER_PY, wrap_b64]
+            else:
+                inner = ["python3", "-I", "-c", op_py, cfg_json]
+            use_chroot = os.path.exists(os.path.join(self.run_dir, "sbx-root-chroot")) or os.path.exists(os.path.join(self.run_dir, "sbx-ns", "mnt"))
+            _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner) if use_chroot else ("", inner)
+            proc = await asyncio.create_subprocess_exec(
+                argv[0], *argv[1:],
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=_clean_child_env(),
+            )
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            stdout_task = asyncio.create_task(proc.stdout.read())
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            pipe_failed = False
+            try:
+                if upload_op == "append":
+                    if has_te:
+                        while True:
+                            line = await _readline_crlf(reader, 120.0, "unexpected EOF in chunked body", "chunk size line")
+                            size_tok = line.split(b";", 1)[0].strip()
+                            if not HEX_CHUNK_RE.match(size_tok):
+                                raise ValueError("invalid chunk size")
+                            sz = int(size_tok, 16)
+                            if sz == 0:
+                                for _ in range(65):
+                                    if await _readline_crlf(reader, 120.0, "unexpected EOF in chunk trailers", "chunk trailers") == b"\r\n":
+                                        break
+                                break
+                            rem = sz
+                            while rem > 0:
+                                part = await asyncio.wait_for(reader.readexactly(min(65536, rem)), timeout=120.0)
+                                if not pipe_failed:
+                                    try:
+                                        proc.stdin.write(part)
+                                        await proc.stdin.drain()
+                                    except (BrokenPipeError, ConnectionResetError):
+                                        pipe_failed = True
+                                rem -= len(part)
+                            if await asyncio.wait_for(reader.readexactly(2), timeout=120.0) != b"\r\n":
+                                raise ValueError("missing CRLF after chunk")
+                    elif cl_vals:
+                        if len(cl_vals) > 1 or not DIGITS_RE.match(cl_vals[0]):
+                            raise ValueError("invalid Content-Length")
+                        rem = int(cl_vals[0])
+                        while rem > 0:
+                            part = await asyncio.wait_for(reader.readexactly(min(65536, rem)), timeout=120.0)
+                            if not pipe_failed:
+                                try:
+                                    proc.stdin.write(part)
+                                    await proc.stdin.drain()
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pipe_failed = True
+                            rem -= len(part)
+                with suppress(BrokenPipeError, ConnectionResetError, OSError):
+                    proc.stdin.close()
+                out_b, err_b = await asyncio.gather(stdout_task, stderr_task)
+                rc = await proc.wait()
+                if rc != 0 or pipe_failed:
+                    await send_json(writer, 500, "Internal Server Error", {"error": err_b.decode("utf-8", "replace").strip() or f"exit {rc}"}, close=True)
+                    return False
+                await send_json(writer, 200, "OK", {"path": path, "size": int(out_b.decode("ascii", "ignore") or "0")})
+                return True
+            except BaseException as e:
+                with suppress(Exception):
+                    proc.kill()
+                for t in (stdout_task, stderr_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                await proc.wait()
+                await send_json(writer, 400, "Bad Request", {"error": str(e)}, close=True)
+                return False
+        raw_tes = get_headers(headers, "Transfer-Encoding")
+        cl_vals = [v.strip() for v in get_headers(headers, "Content-Length")]
+        has_te = bool(raw_tes)
+        if len(raw_tes) > 1 or (has_te and raw_tes[0].strip().lower() != "chunked") or (has_te and cl_vals):
+            await send_json(writer, 400, "Bad Request", {"error": "unsupported framing headers"}, close=True)
+            return False
+        writer_py = (
+            "import json, os, sys, uuid\n"
+            "cfg = json.loads(sys.argv[1])\n"
+            "p = cfg['path']\n"
+            "if cfg.get('mkdir'):\n"
+            "    d = os.path.dirname(p)\n"
+            "    if d: os.makedirs(d, exist_ok=True)\n"
+            "tmp = f'{p}.sbx-tmp-{uuid.uuid4().hex[:12]}'\n"
+            "total = 0\n"
+            "try:\n"
+            "    with open(tmp, 'wb') as f:\n"
+            "        while True:\n"
+            "            chunk = sys.stdin.buffer.read(65536)\n"
+            "            if not chunk: break\n"
+            "            f.write(chunk); total += len(chunk)\n"
+            "    if cfg.get('mode'):\n"
+            "        os.chmod(tmp, int(cfg['mode'], 8))\n"
+            "    os.replace(tmp, p)\n"
+            "    sys.stdout.write(str(total))\n"
+            "except BaseException:\n"
+            "    try: os.unlink(tmp)\n"
+            "    except OSError: pass\n"
+            "    raise\n"
+        )
+        cfg_json = _j({"path": path, "mkdir": mkdir_flag, "mode": mode_s or None})
+        if req_user is not None:
+            wrap_cfg = {"user": req_user, "cmd": ["python3", "-I", "-c", writer_py, cfg_json], "env": {}}
+            wrap_b64 = base64.b64encode(_j(wrap_cfg).encode("utf-8")).decode("ascii")
+            inner = ["python3", "-I", "-c", _EXEC_AS_USER_PY, wrap_b64]
+        else:
+            inner = ["python3", "-I", "-c", writer_py, cfg_json]
+        use_chroot = os.path.exists(os.path.join(self.run_dir, "sbx-root-chroot")) or os.path.exists(os.path.join(self.run_dir, "sbx-ns", "mnt"))
+        if use_chroot:
+            _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
+        else:
+            argv = inner
+        proc = await asyncio.create_subprocess_exec(
+            argv[0], *argv[1:],
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_clean_child_env(),
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stdout_task = asyncio.create_task(proc.stdout.read())
+        stderr_task = asyncio.create_task(proc.stderr.read())
+        pipe_failed = False
+        total = 0
+        try:
+            if has_te:
+                while True:
+                    line = await _readline_crlf(reader, 120.0, "unexpected EOF in chunked body", "chunk size line")
+                    size_tok = line.split(b";", 1)[0].strip()
+                    if not HEX_CHUNK_RE.match(size_tok):
+                        raise ValueError("invalid chunk size")
+                    sz = int(size_tok, 16)
+                    if sz == 0:
+                        for _ in range(65):
+                            if await _readline_crlf(reader, 120.0, "unexpected EOF in chunk trailers", "chunk trailers") == b"\r\n":
+                                break
+                        break
+                    rem = sz
+                    while rem > 0:
+                        part = await asyncio.wait_for(reader.readexactly(min(65536, rem)), timeout=120.0)
+                        if not pipe_failed:
+                            try:
+                                proc.stdin.write(part)
+                                await proc.stdin.drain()
+                            except (BrokenPipeError, ConnectionResetError):
+                                pipe_failed = True
+                        rem -= len(part)
+                        total += len(part)
+                    if await asyncio.wait_for(reader.readexactly(2), timeout=120.0) != b"\r\n":
+                        raise ValueError("missing CRLF after chunk")
+            elif cl_vals:
+                if len(cl_vals) > 1 or not DIGITS_RE.match(cl_vals[0]):
+                    raise ValueError("invalid Content-Length")
+                rem = int(cl_vals[0])
+                while rem > 0:
+                    part = await asyncio.wait_for(reader.readexactly(min(65536, rem)), timeout=120.0)
+                    if not pipe_failed:
+                        try:
+                            proc.stdin.write(part)
+                            await proc.stdin.drain()
+                        except (BrokenPipeError, ConnectionResetError):
+                            pipe_failed = True
+                    rem -= len(part)
+                    total += len(part)
+            with suppress(BrokenPipeError, ConnectionResetError, OSError):
+                proc.stdin.close()
+            out_b, err_b = await asyncio.gather(stdout_task, stderr_task)
+            rc = await proc.wait()
+            if rc != 0 or pipe_failed:
+                await send_json(writer, 500, "Internal Server Error", {"error": err_b.decode("utf-8", "replace").strip() or f"exit {rc}"}, close=True)
+                return False
+            await send_json(writer, 200, "OK", {"path": path, "size": total})
+            return True
+        except BaseException as e:
+            with suppress(Exception):
+                proc.kill()
+            for t in (stdout_task, stderr_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await proc.wait()
+            await send_json(writer, 400, "Bad Request", {"error": str(e)}, close=True)
+            return False
+
+    async def _handle_file_get(self, qs: dict[str, list[str]], writer: asyncio.StreamWriter) -> bool:
+        path = (qs.get("path") or [""])[0]
+        if not path or "\x00" in path:
+            await send_json(writer, 400, "Bad Request", {"error": "invalid path"}, close=True)
+            return False
+        req_user = (qs.get("user") or [None])[0]
+        if req_user is not None and not USER_SPEC_RE.fullmatch(req_user):
+            await send_json(writer, 400, "Bad Request", {"error": f"invalid user: {req_user!r}"}, close=True)
+            return False
+        reader_py = (
+            "import os, sys\n"
+            "p = sys.argv[1]\n"
+            "if os.path.isdir(p): sys.exit(67)\n"
+            "if not os.path.exists(p): sys.exit(66)\n"
+            "with open(p, 'rb') as f:\n"
+            "    while True:\n"
+            "        c = f.read(65536)\n"
+            "        if not c: break\n"
+            "        sys.stdout.buffer.write(c)\n"
+        )
+        if req_user is not None:
+            wrap_cfg = {"user": req_user, "cmd": ["python3", "-I", "-c", reader_py, path], "env": {}}
+            wrap_b64 = base64.b64encode(_j(wrap_cfg).encode("utf-8")).decode("ascii")
+            inner = ["python3", "-I", "-c", _EXEC_AS_USER_PY, wrap_b64]
+        else:
+            inner = ["python3", "-I", "-c", reader_py, path]
+        use_chroot = os.path.exists(os.path.join(self.run_dir, "sbx-root-chroot")) or os.path.exists(os.path.join(self.run_dir, "sbx-ns", "mnt"))
+        if use_chroot:
+            _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
+        else:
+            argv = inner
+        proc = await asyncio.create_subprocess_exec(
+            argv[0], *argv[1:],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_clean_child_env(),
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+        try:
+            first = await proc.stdout.read(65536)
+            if not first:
+                err_b = await proc.stderr.read()
+                rc = await proc.wait()
+                if rc == 66:
+                    await send_json(writer, 404, "Not Found", {"error": f"no such file: {path}"})
+                    return True
+                if rc == 67:
+                    await send_json(writer, 400, "Bad Request", {"error": f"path is a directory: {path}"})
+                    return True
+                if rc != 0:
+                    await send_json(writer, 500, "Internal Server Error", {"error": err_b.decode("utf-8", "replace").strip() or f"exit {rc}"}, close=True)
+                    return False
+            head = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(head)
+            await writer.drain()
+            if first:
+                writer.write(f"{len(first):x}\r\n".encode("ascii") + first + b"\r\n")
+                await writer.drain()
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                await writer.drain()
+            err_b = await proc.stderr.read()
+            rc = await proc.wait()
+            if rc != 0:
+                log(f"file GET {path} failed mid-stream (rc={rc}): {err_b.decode('utf-8', 'replace').strip()}")
+                return False
+            writer.write(b"0\r\n\r\n")
+            await writer.drain()
+            return False
+        finally:
+            if proc.returncode is None:
+                with suppress(Exception):
+                    proc.kill()
+                await proc.wait()
 
     async def _handle_tunnel(
         self, head: bytes, qs: dict[str, list[str]], ws_reader: asyncio.StreamReader, ws_writer: asyncio.StreamWriter,

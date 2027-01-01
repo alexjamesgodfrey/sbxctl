@@ -540,7 +540,19 @@ class RemoteFunction(Generic[T]):
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Any] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
@@ -581,7 +593,19 @@ class RemoteFunction(Generic[T]):
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
         self.reserve_key = reserve_key
+        self.cpu = cpu
+        self.memory = memory
+        self.gpu = gpu
+        self.sandbox_timeout = sandbox_timeout
+        self.idle_timeout = idle_timeout
+        self.workdir = workdir
+        self.block_network = block_network
+        self.egress_allow = tuple(egress_allow) if egress_allow is not None else None
+        self.ephemeral = ephemeral
+        self.no_snapshot = no_snapshot
+        self.ttl = ttl
         self.tags = dict(tags) if tags else None
         self.wait_setup = wait_setup
         self.on_exit = on_exit
@@ -625,7 +649,19 @@ class RemoteFunction(Generic[T]):
             "branch": self.branch,
             "clone": self.clone,
             "snapshot": self.snapshot,
+            "image": self.image,
             "reserve_key": self.reserve_key,
+            "cpu": self.cpu,
+            "memory": self.memory,
+            "gpu": self.gpu,
+            "sandbox_timeout": self.sandbox_timeout,
+            "idle_timeout": self.idle_timeout,
+            "workdir": self.workdir,
+            "block_network": self.block_network,
+            "egress_allow": self.egress_allow,
+            "ephemeral": self.ephemeral,
+            "no_snapshot": self.no_snapshot,
+            "ttl": self.ttl,
             "tags": self.tags,
             "wait_setup": self.wait_setup,
             "on_exit": self.on_exit,
@@ -698,7 +734,19 @@ class RemoteFunction(Generic[T]):
                 branch=self.branch,
                 snapshot=self.snapshot,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
+                **({"cpu": self.cpu} if self.cpu is not None else {}),
+                **({"memory": self.memory} if self.memory is not None else {}),
+                **({"gpu": self.gpu} if self.gpu is not None else {}),
+                **({"timeout": self.sandbox_timeout} if self.sandbox_timeout is not None else {}),
+                **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+                **({"workdir": self.workdir} if self.workdir is not None else {}),
+                **({"block_network": self.block_network} if self.block_network is not None else {}),
+                **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+                **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+                **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+                **({"ttl": self.ttl} if self.ttl is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
                 on_exit=self.pool_on_exit,
@@ -818,7 +866,19 @@ class RemoteFunction(Generic[T]):
             mounts=self.mounts,
             on_exit=self.on_exit,
             **({"clone": self.clone} if self.clone is not None else {}),
+            **({"image": self.image} if self.image is not None else {}),
             **({"reserve_key": eff_key} if eff_key is not None else {}),
+            **({"cpu": self.cpu} if self.cpu is not None else {}),
+            **({"memory": self.memory} if self.memory is not None else {}),
+            **({"gpu": self.gpu} if self.gpu is not None else {}),
+            **({"timeout": self.sandbox_timeout} if self.sandbox_timeout is not None else {}),
+            **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+            **({"workdir": self.workdir} if self.workdir is not None else {}),
+            **({"block_network": self.block_network} if self.block_network is not None else {}),
+            **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+            **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+            **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+            **({"ttl": self.ttl} if self.ttl is not None else {}),
         ) as box:
             return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
 
@@ -841,7 +901,19 @@ class RemoteFunction(Generic[T]):
                 branch=self.branch,
                 snapshot=self.snapshot,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
+                **({"cpu": self.cpu} if self.cpu is not None else {}),
+                **({"memory": self.memory} if self.memory is not None else {}),
+                **({"gpu": self.gpu} if self.gpu is not None else {}),
+                **({"timeout": self.sandbox_timeout} if self.sandbox_timeout is not None else {}),
+                **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+                **({"workdir": self.workdir} if self.workdir is not None else {}),
+                **({"block_network": self.block_network} if self.block_network is not None else {}),
+                **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+                **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+                **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+                **({"ttl": self.ttl} if self.ttl is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
                 on_exit=self.pool_on_exit,
@@ -922,7 +994,19 @@ class RemoteFunction(Generic[T]):
                 mounts=self.mounts,
                 on_exit=self.on_exit,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
+                **({"cpu": self.cpu} if self.cpu is not None else {}),
+                **({"memory": self.memory} if self.memory is not None else {}),
+                **({"gpu": self.gpu} if self.gpu is not None else {}),
+                **({"timeout": self.sandbox_timeout} if self.sandbox_timeout is not None else {}),
+                **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+                **({"workdir": self.workdir} if self.workdir is not None else {}),
+                **({"block_network": self.block_network} if self.block_network is not None else {}),
+                **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+                **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+                **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+                **({"ttl": self.ttl} if self.ttl is not None else {}),
             ) as box:
                 return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=())
 
@@ -1053,7 +1137,19 @@ class AsyncRemoteFunction(Generic[T]):
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Any] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
@@ -1094,7 +1190,19 @@ class AsyncRemoteFunction(Generic[T]):
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
         self.reserve_key = reserve_key
+        self.cpu = cpu
+        self.memory = memory
+        self.gpu = gpu
+        self.sandbox_timeout = sandbox_timeout
+        self.idle_timeout = idle_timeout
+        self.workdir = workdir
+        self.block_network = block_network
+        self.egress_allow = tuple(egress_allow) if egress_allow is not None else None
+        self.ephemeral = ephemeral
+        self.no_snapshot = no_snapshot
+        self.ttl = ttl
         self.tags = dict(tags) if tags else None
         self.wait_setup = wait_setup
         self.on_exit = on_exit
@@ -1136,7 +1244,19 @@ class AsyncRemoteFunction(Generic[T]):
             "branch": self.branch,
             "clone": self.clone,
             "snapshot": self.snapshot,
+            "image": self.image,
             "reserve_key": self.reserve_key,
+            "cpu": self.cpu,
+            "memory": self.memory,
+            "gpu": self.gpu,
+            "sandbox_timeout": self.sandbox_timeout,
+            "idle_timeout": self.idle_timeout,
+            "workdir": self.workdir,
+            "block_network": self.block_network,
+            "egress_allow": self.egress_allow,
+            "ephemeral": self.ephemeral,
+            "no_snapshot": self.no_snapshot,
+            "ttl": self.ttl,
             "tags": self.tags,
             "wait_setup": self.wait_setup,
             "on_exit": self.on_exit,
@@ -1201,7 +1321,19 @@ class AsyncRemoteFunction(Generic[T]):
                 branch=self.branch,
                 snapshot=self.snapshot,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
+                **({"cpu": self.cpu} if self.cpu is not None else {}),
+                **({"memory": self.memory} if self.memory is not None else {}),
+                **({"gpu": self.gpu} if self.gpu is not None else {}),
+                **({"timeout": self.sandbox_timeout} if self.sandbox_timeout is not None else {}),
+                **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+                **({"workdir": self.workdir} if self.workdir is not None else {}),
+                **({"block_network": self.block_network} if self.block_network is not None else {}),
+                **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+                **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+                **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+                **({"ttl": self.ttl} if self.ttl is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
                 on_exit=self.pool_on_exit,
@@ -1306,7 +1438,19 @@ class AsyncRemoteFunction(Generic[T]):
             mounts=self.mounts,
             on_exit=self.on_exit,
             **({"clone": self.clone} if self.clone is not None else {}),
+            **({"image": self.image} if self.image is not None else {}),
             **({"reserve_key": eff_key} if eff_key is not None else {}),
+            **({"cpu": self.cpu} if self.cpu is not None else {}),
+            **({"memory": self.memory} if self.memory is not None else {}),
+            **({"gpu": self.gpu} if self.gpu is not None else {}),
+            **({"timeout": self.sandbox_timeout} if self.sandbox_timeout is not None else {}),
+            **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+            **({"workdir": self.workdir} if self.workdir is not None else {}),
+            **({"block_network": self.block_network} if self.block_network is not None else {}),
+            **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+            **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+            **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+            **({"ttl": self.ttl} if self.ttl is not None else {}),
         ) as box:
             return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
 

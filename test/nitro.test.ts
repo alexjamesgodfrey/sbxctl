@@ -3204,7 +3204,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
           const u = new URL(url)
           const podName = u.pathname.split("/").filter(Boolean)[5]!
           const command = u.searchParams.getAll("command")
-          execCalls.push({ pod: podName, command, ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}) })
+          execCalls.push({ pod: podName, command, ...(opts?.stdin !== undefined ? { stdin: typeof opts.stdin === "string" ? opts.stdin : Buffer.from(opts.stdin).toString("utf8") } : {}) })
           return { code: 0, stdout: "", stderr: "" }
         },
         fetch: async (url, init) => {
@@ -3350,7 +3350,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       execWs: async (url, execOpts) => {
         const u = new URL(url)
         const command = u.searchParams.getAll("command")
-        wsExecCalls.push({ pod: u.pathname.split("/").filter(Boolean)[5]!, command, ...(execOpts?.stdin !== undefined ? { stdin: execOpts.stdin } : {}) })
+        wsExecCalls.push({ pod: u.pathname.split("/").filter(Boolean)[5]!, command, ...(execOpts?.stdin !== undefined ? { stdin: typeof execOpts.stdin === "string" ? execOpts.stdin : Buffer.from(execOpts.stdin).toString("utf8") } : {}) })
         const out = command.includes("--stream") ? "S:booting\nS:ready\n" : ""
         if (out) execOpts?.onStdout?.(out)
         return { code: 0, stdout: out, stderr: "" }

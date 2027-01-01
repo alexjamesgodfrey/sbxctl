@@ -137,22 +137,24 @@ export const fakeNitro = (): FakeNitro => {
     bucketMap.set(`snapshots/${snapId}.json`, JSON.stringify(manifest))
   }
 
-  const runInPodCommand = (pod: string, container: string, rawCommand: string, inSandbox: boolean, stdin?: string, onStdout?: (t: string) => void): RunResult => {
+  const runInPodCommand = (pod: string, container: string, rawCommand: string, inSandbox: boolean, stdin?: string | Uint8Array, onStdout?: (t: string) => void): RunResult => {
     const snapMatch = /(?:^|\s)--snapshot\s+(\S+)/.exec(rawCommand)
     const command = snapMatch ? `--snapshot ${snapMatch[1]!}` : rawCommand
     if (objects.get(key("pod", pod, "sbx"))?.status?.phase !== "Running") return err(`pod "${pod}" is not running`)
-    state.execs.push({ pod, container, command, inSandbox, ...(stdin !== undefined ? { stdin } : {}) })
-    const done = state.onExec?.(command, stdin) ?? ok()
+    const stdinStr = typeof stdin === "string" ? stdin : stdin !== undefined ? Buffer.from(stdin).toString("utf8") : undefined
+    state.execs.push({ pod, container, command, inSandbox, ...(stdinStr !== undefined ? { stdin: stdinStr } : {}) })
+    const done = state.onExec?.(command, stdinStr) ?? ok()
     if (snapMatch && done.code === 0) recordSnapshotResult(pod, command)
     if (done.stdout) onStdout?.(done.stdout)
     return done
   }
 
-  const baseExec = async (cmd: string, args: ReadonlyArray<string>, options?: { input?: string; onStdout?: (t: string) => void }): Promise<RunResult> => {
-    state.calls.push({ cmd, args, ...(options?.input !== undefined ? { input: options.input } : {}) })
-    if (cmd === "aws") return aws(args, options?.input)
-    if (cmd === "kubectl") return kubectl(args, options?.input, options?.onStdout)
-    if (cmd === "docker") return docker(args, options?.input)
+  const baseExec = async (cmd: string, args: ReadonlyArray<string>, options?: { input?: string | Uint8Array; onStdout?: (t: string) => void }): Promise<RunResult> => {
+    const inputStr = typeof options?.input === "string" ? options.input : options?.input !== undefined ? Buffer.from(options.input).toString("utf8") : undefined
+    state.calls.push({ cmd, args, ...(inputStr !== undefined ? { input: inputStr } : {}) })
+    if (cmd === "aws") return aws(args, inputStr)
+    if (cmd === "kubectl") return kubectl(args, inputStr, options?.onStdout)
+    if (cmd === "docker") return docker(args, inputStr)
     return err(`unknown command: ${cmd}`)
   }
 

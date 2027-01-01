@@ -31,6 +31,7 @@ import { asRead, DEFAULTS_PROFILE, ownerRefusal, scheduleOwnerOf, servedCatalog,
 import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
+import { formatGpu, parseGpu } from "./resources.ts"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
@@ -146,6 +147,7 @@ export const DEFAULTS: Record<string, Section> = {
     idle_minutes: 30,
     keep_snapshots: 2,
     region: "",
+    gpu: "",
     // "" is the provider's default (gVisor); "vm" is a full virtual machine with its own kernel.
     runtime: "",
     // Who sees sandboxes on a control plane: "profile" (everyone admitted) or "owner" (owner + admins only).
@@ -294,7 +296,9 @@ export const DEFAULTS: Record<string, Section> = {
   // python:3.12-slim-trixie). prebuilt: the id one of those two commands printed, which new
   // sandboxes then start from ("" builds the image when it is first needed). rebake: a cron line
   // (UTC) on which the control plane bakes it anew and gives it to new sandboxes.
-  image: { enabled: false, base: "", prebuilt: "", rebake: "" },
+  image: { enabled: false, base: "", prebuilt: "", rebake: "", ad_hoc: true },
+  // Allowed S3 buckets or bucket/prefix patterns for per-sandbox S3 mounts (`Mount.from_s3` / `--s3-mount`).
+  mounts: { s3_allow: [] },
   // A cache that outlives sandboxes: a volume of the provider's (local Docker), mounted at
   // mount_path, that keeps what package managers downloaded (pkg_caches) and bare mirrors of the
   // repos to clone with (git_mirrors). Each person's sandboxes use a part of it of their own.
@@ -736,7 +740,20 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   }
   if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
   if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
+  if (typeof c.image!.ad_hoc !== "boolean") refuse(`[image] ad_hoc is true or false, not ${JSON.stringify(c.image!.ad_hoc)}`)
+  if (!Array.isArray(c.mounts!.s3_allow) || !c.mounts!.s3_allow.every((x: unknown) => typeof x === "string" && x.trim().length > 0)) {
+    refuse(`[mounts] s3_allow must be a list of bucket or bucket/prefix strings, not ${JSON.stringify(c.mounts!.s3_allow)}`)
+  }
+  const s3Allow = (c.mounts!.s3_allow as string[]).map((s) => s.trim())
   if (typeof sandbox.self_resize !== "boolean") refuse(`[sandbox] self_resize is true or false, not ${JSON.stringify(sandbox.self_resize)}`)
+  if (typeof sandbox.gpu !== "string") refuse(`[sandbox] gpu is a string (e.g. "T4", "A100:2", or ""), not ${JSON.stringify(sandbox.gpu)}`)
+  let defaultGpu: string | undefined
+  try {
+    const parsed = parseGpu(sandbox.gpu)
+    defaultGpu = parsed ? formatGpu(parsed) : undefined
+  } catch (cause) {
+    refuse(`[sandbox] ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
   if (!isGitCloneMode(c.git!.clone)) refuse(`[git] clone is "full", "thin" or "blobless", not ${JSON.stringify(c.git!.clone)}`)
   const rest = c.sleep!
   // The knowledge store, made when something asks for it: the stored sessions, a start command's results.
@@ -1134,6 +1151,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     idleMinutes: rest.idle_minutes || sandbox.idle_minutes,
     keepSnapshots: sandbox.keep_snapshots,
     ...(sandbox.region ? { region: sandbox.region } : {}),
+    ...(defaultGpu ? { gpu: defaultGpu } : {}),
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),
     visibility: sandbox.visibility as "profile" | "owner",
     ...(Object.keys(tags).length ? { tags } : {}),
@@ -1159,6 +1177,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     repoPanes,
     ports: sandbox.ports,
     image: sandbox.image,
+    adHocImages: c.image!.ad_hoc !== false,
+    ...(s3Allow.length ? { s3Allow } : {}),
     preview: {
       ...(c.preview!.idle_minutes ? { idleMinutes: c.preview!.idle_minutes } : {}),
       ...(Object.keys(previewPanes).length ? { repoPanes: previewPanes } : {}),

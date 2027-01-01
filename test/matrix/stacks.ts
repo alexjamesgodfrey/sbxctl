@@ -221,7 +221,7 @@ export const STACKS: ReadonlyArray<Stack> = [
     about: "a cache that outlives sandboxes, and images built ahead of them",
     plugins: () => [P.cache({ volume: "sbx-matrix-cache" }), P.image()],
     refused: {
-      modal: needs("modal", "cache", "volumes"),
+      modal: needs("modal", "cache", "volumes.subPath"),
       nitro: needs("nitro", "cache", "volumes"),
       exe: needs("exe", "cache", "volumes"),
     },

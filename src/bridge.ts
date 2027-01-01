@@ -8,18 +8,21 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks"
 import { Buffer } from "node:buffer"
+import { randomBytes } from "node:crypto"
 import { format } from "node:util"
 import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect"
 import pkg from "../package.json" with { type: "json" }
 import { loadRoot, onProvider, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { runRemote } from "./control/client.ts"
-import { makeEngine, type Engine } from "./core/engine.ts"
-import { sq } from "./core/host.ts"
+import { makeEngine, type CustomImageSpec, type Engine } from "./core/engine.ts"
+import { validateExecEnv, validateExecUser } from "./core/exec.ts"
+import { parseDurationSeconds, sq } from "./core/host.ts"
+import { normalizeS3Mount, pushDatasetLocal, resolveModalDatasetOptions } from "./core/mounts.ts"
 import { ownCommit } from "./core/pin.ts"
-import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
-import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
+import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type S3MountSpec, type SandboxPlugin, type VolumeMountSpec } from "./core/plugin.ts"
+import { fail, SandboxProvider, SbxError, type FileWriteStream } from "./core/provider.ts"
 import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
-import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
+import { parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 import { parseTag, tagKey, tagsOf } from "./core/tags.ts"
@@ -90,6 +93,34 @@ const optStringArray = (params: Record<string, unknown>, key: string): string[] 
   return v
 }
 
+const optExecEnv = (params: Record<string, unknown>, key = "env"): Record<string, string> | undefined => {
+  const v = params[key]
+  if (v === undefined || v === null) return undefined
+  if (typeof v !== "object" || Array.isArray(v)) {
+    throw rpcError(-32602, "invalid_params", `${key} must be an object mapping strings to strings`)
+  }
+  const out: Record<string, string> = {}
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val !== "string") throw rpcError(-32602, "invalid_params", `${key}.${k} must be a string`)
+    out[k] = val
+  }
+  try {
+    return validateExecEnv(out)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optExecUser = (params: Record<string, unknown>): string | undefined => {
+  const v = optString(params, "user")
+  if (v === undefined) return undefined
+  try {
+    return validateExecUser(v)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
 const optCpuParam = (params: Record<string, unknown>): number | undefined => {
   const v = params.cpu
   if (v === undefined || v === null) return undefined
@@ -110,6 +141,59 @@ const optMemoryParam = (params: Record<string, unknown>): number | undefined => 
   } catch (cause) {
     throw rpcError(-32602, "invalid_params", text(cause))
   }
+}
+
+const optGpuParam = (params: Record<string, unknown>): string | undefined => {
+  const v = optString(params, "gpu")
+  if (v === undefined) return undefined
+  try {
+    parseGpu(v)
+    return v
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optTimeoutSecondsParam = (params: Record<string, unknown>): number | undefined => {
+  const raw = params.timeoutSeconds ?? params.timeout
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    throw rpcError(-32602, "invalid_params", "timeout must be a duration string (e.g. 30m) or positive number of seconds")
+  }
+  try {
+    return parseDurationSeconds(raw)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optIdleMinutesParam = (params: Record<string, unknown>): number | undefined => {
+  const hasMinutes = params.idleMinutes !== undefined && params.idleMinutes !== null
+  const rawTimeout = params.idleTimeout ?? params.idleTimeoutSeconds
+  const hasTimeout = rawTimeout !== undefined && rawTimeout !== null
+  if (hasMinutes && hasTimeout) {
+    throw rpcError(-32602, "invalid_params", "pass either idleMinutes or idleTimeout/idleTimeoutSeconds, not both")
+  }
+  if (hasMinutes) {
+    const v = params.idleMinutes
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+      throw rpcError(-32602, "invalid_params", "idleMinutes must be a non-negative finite number")
+    }
+    return v
+  }
+  if (hasTimeout) {
+    if (rawTimeout === 0) return 0
+    if (typeof rawTimeout === "string" && /^0(?:\.0+)?(?:s|m|h)?$/i.test(rawTimeout.trim())) return 0
+    if (typeof rawTimeout !== "number" && typeof rawTimeout !== "string") {
+      throw rpcError(-32602, "invalid_params", "idleTimeout must be 0, a duration string (e.g. 10m), or non-negative seconds")
+    }
+    try {
+      return parseDurationSeconds(rawTimeout) / 60
+    } catch (cause) {
+      throw rpcError(-32602, "invalid_params", text(cause))
+    }
+  }
+  return undefined
 }
 
 const formatUrls = (urls: ReadonlyArray<{ name: string; url: string }>) =>
@@ -243,7 +327,7 @@ export const runBridge = async (): Promise<number> => {
       id,
       error: { code, message, ...(kind ? { data: { kind } } : {}) },
     })
-  const sendStream = (id: RpcId, stream: "stdout" | "stderr", data: string) =>
+  const sendStream = (id: RpcId, stream: "stdout" | "stderr" | "data", data: string) =>
     sendFrame({ jsonrpc: "2.0", method: "stream", params: { id, stream, data } })
 
   const store = new Store()
@@ -251,6 +335,16 @@ export const runBridge = async (): Promise<number> => {
   const runtimes = new Map<string, ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
   const activeFibers = new Map<string, Fiber.Fiber<unknown, SbxError>>()
   const activeAborts = new Map<string, AbortController>()
+  const openFileWrites = new Map<string, { readonly path: string; readonly stream: FileWriteStream; nextSeq: number; received: number; chain: Promise<void>; timer: ReturnType<typeof setTimeout> }>()
+  const ephemeralOwned = new Set<string>()
+  const FILE_WRITE_IDLE_MS = 5 * 60_000
+  const armWriteTimer = (handleId: string, entry: { readonly stream: FileWriteStream; timer: ReturnType<typeof setTimeout> }) => {
+    clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => {
+      if (openFileWrites.delete(handleId)) void entry.stream.abort().catch(() => {})
+    }, FILE_WRITE_IDLE_MS)
+    entry.timer.unref?.()
+  }
   const inFlight = new Set<Promise<void>>()
   let shuttingDown = false
   let doneResolve!: (code: number) => void
@@ -518,7 +612,12 @@ export const runBridge = async (): Promise<number> => {
     const params = asObject(rawParams)
     switch (method) {
       case "ping": {
-        return { protocolVersion: PROTOCOL_VERSION, version: pkg.version, pid: process.pid }
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          version: pkg.version,
+          pid: process.pid,
+          capabilities: ["file.stream", "exec.env", "exec.user", "exec.stdinBase64", "sandbox.ephemeral"],
+        }
       }
       case "version": {
         return {
@@ -600,11 +699,13 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const profileFilter = optString(params, "profile")
         const local = optBool(params, "local") ?? false
+        const includeEphemeral = optBool(params, "includeEphemeral") ?? false
         const wantedTags = parseTagFilter(params.tag ?? params.tags)
         if (!local) await syncProfiles(root, profileFilter)
         const sandboxes = store
           .all()
           .filter((s) => !profileFilter || s.profile === profileFilter)
+          .filter((s) => includeEphemeral || s.plugins.core?.ephemeral !== true)
           .filter((s) => {
             if (!wantedTags.length) return true
             const tags = tagsOf(s.plugins.core?.tags)
@@ -669,12 +770,82 @@ export const runBridge = async (): Promise<number> => {
         }
         const clone: GitCloneMode | undefined = rawClone
         const snapshot = optString(params, "snapshot")
+        const rawImage = params.image
+        let image: string | CustomImageSpec | undefined
+        if (rawImage !== undefined && rawImage !== null) {
+          if (typeof rawImage === "string") {
+            image = rawImage
+          } else if (typeof rawImage === "object" && !Array.isArray(rawImage)) {
+            const obj = rawImage as Record<string, unknown>
+            const base = optString(obj, "base")
+            const commands = optStringArray(obj, "commands")
+            image = { ...(base !== undefined ? { base } : {}), ...(commands !== undefined ? { commands } : {}) }
+          } else {
+            throw rpcError(-32602, "invalid_params", "image must be a string image ID or { base?, commands? } object")
+          }
+        }
+        const rawVolumes = params.volumes
+        let volumes: VolumeMountSpec[] | undefined
+        if (rawVolumes !== undefined && rawVolumes !== null) {
+          if (!Array.isArray(rawVolumes)) throw rpcError(-32602, "invalid_params", "volumes must be an array")
+          volumes = rawVolumes.map((item) => {
+            const o = asObject(item, "volume")
+            return {
+              name: needString(o, "name"),
+              mountPath: needString(o, "mountPath"),
+              ...(optBool(o, "readOnly") !== undefined ? { readOnly: optBool(o, "readOnly") } : {}),
+              ...(optString(o, "subPath") !== undefined ? { subPath: optString(o, "subPath") } : {}),
+            }
+          })
+        }
+        const rawS3 = params.s3Mounts
+        let s3Mounts: S3MountSpec[] | undefined
+        if (rawS3 !== undefined && rawS3 !== null) {
+          if (!Array.isArray(rawS3)) throw rpcError(-32602, "invalid_params", "s3Mounts must be an array")
+          s3Mounts = rawS3.map((item) => {
+            const o = asObject(item, "s3Mount")
+            const fmt = optString(o, "format")
+            if (fmt !== undefined && fmt !== "auto" && fmt !== "rafs" && fmt !== "raw") {
+              throw rpcError(-32602, "invalid_params", `s3Mount.format must be auto, rafs, or raw, got ${JSON.stringify(fmt)}`)
+            }
+            return normalizeS3Mount({
+              bucket: needString(o, "bucket"),
+              mountPath: needString(o, "mountPath"),
+              readOnly: optBool(o, "readOnly") ?? true,
+              ...(optString(o, "prefix") !== undefined ? { prefix: optString(o, "prefix") } : {}),
+              ...(optString(o, "key") !== undefined ? { key: optString(o, "key") } : {}),
+              ...(optString(o, "secret") !== undefined ? { secret: optString(o, "secret") } : {}),
+              ...(fmt ? { format: fmt } : {}),
+            })
+          })
+        }
         const reserveKey = optString(params, "reserveKey")
         const waitSetup = optBool(params, "waitSetup") ?? false
         const pair = optBool(params, "pair") ?? false
         const open = optBool(params, "open") ?? false
         const cpu = optCpuParam(params)
         const memoryMiB = optMemoryParam(params)
+        const gpu = optGpuParam(params)
+        const timeoutSeconds = optTimeoutSecondsParam(params)
+        const idleMinutes = optIdleMinutesParam(params)
+        const workdir = optString(params, "workdir")
+        const blockNetwork = optBool(params, "blockNetwork")
+        const egressAllow = optStringArray(params, "egressAllow")
+        const ephemeral = optBool(params, "ephemeral")
+        const noSnapshot = optBool(params, "noSnapshot")
+        const rawTtl = params.ttlSeconds ?? params.ttl
+        let ttlSeconds: number | undefined
+        if (rawTtl !== undefined && rawTtl !== null) {
+          if (typeof rawTtl !== "number" && typeof rawTtl !== "string") {
+            throw rpcError(-32602, "invalid_params", "ttl must be a duration string (e.g. 30m) or positive number of seconds")
+          }
+          try {
+            ttlSeconds = parseDurationSeconds(rawTtl)
+          } catch (cause) {
+            throw rpcError(-32602, "invalid_params", text(cause))
+          }
+        }
+        const reapOnExit = optBool(params, "reapOnExit") ?? (ephemeral === true)
         let tags: Record<string, string> | undefined
         if (params.tags !== undefined && params.tags !== null) {
           if (typeof params.tags !== "object" || Array.isArray(params.tags)) {
@@ -699,9 +870,21 @@ export const runBridge = async (): Promise<number> => {
                 ...(branch ? { branch } : {}),
                 ...(clone ? { clone } : {}),
                 ...(snapshot !== undefined ? { snapshot } : {}),
+                ...(image !== undefined ? { image } : {}),
+                ...(volumes?.length ? { volumes } : {}),
+                ...(s3Mounts?.length ? { s3Mounts } : {}),
                 ...(reserveKey !== undefined ? { reserveKey } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+                ...(gpu !== undefined ? { gpu } : {}),
+                ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+                ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+                ...(workdir !== undefined ? { workdir } : {}),
+                ...(blockNetwork !== undefined ? { blockNetwork } : {}),
+                ...(egressAllow !== undefined ? { egressAllow } : {}),
+                ...(ephemeral !== undefined ? { ephemeral } : {}),
+                ...(noSnapshot !== undefined ? { noSnapshot } : {}),
+                ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
                 ...(tags && Object.keys(tags).length ? { tags } : {}),
                 ...(waitSetup ? { waitSetup: true } : {}),
                 pair,
@@ -718,6 +901,7 @@ export const runBridge = async (): Promise<number> => {
           initialProvider,
           id,
         )
+        if (reapOnExit) ephemeralOwned.add(name)
         const adoptedProvider = madeOn(root, name)
         const effectiveInitial = initialProvider ?? root.profile(profileName).provider.name
         if (needAdoptedUrls && adoptedProvider && adoptedProvider !== effectiveInitial) {
@@ -751,6 +935,7 @@ export const runBridge = async (): Promise<number> => {
           if (!store.get(name)) await syncProfiles(root, requestedProfile)
           const profileName = pickProfile(root, requestedProfile, name)
           await withEngine(root, profileName, (e) => e.rm(name, { force, keepSnapshot }), madeOn(root, name), id)
+          ephemeralOwned.delete(name)
         }
         return { removed: names }
       }
@@ -797,14 +982,15 @@ export const runBridge = async (): Promise<number> => {
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const cpu = optCpuParam(params)
         const memoryMiB = optMemoryParam(params)
+        const gpu = optGpuParam(params)
         const reset = optBool(params, "reset") ?? false
         const wake = optBool(params, "wake") ?? true
         const waitSetup = optBool(params, "waitSetup") ?? false
-        if (reset && (cpu !== undefined || memoryMiB !== undefined)) {
-          throw rpcError(-32602, "invalid_params", "reset cannot be combined with cpu or memory")
+        if (reset && (cpu !== undefined || memoryMiB !== undefined || gpu !== undefined)) {
+          throw rpcError(-32602, "invalid_params", "reset cannot be combined with cpu, memory, or gpu")
         }
-        if (!reset && cpu === undefined && memoryMiB === undefined) {
-          throw rpcError(-32602, "invalid_params", "give cpu, memory, or reset: true")
+        if (!reset && cpu === undefined && memoryMiB === undefined && gpu === undefined) {
+          throw rpcError(-32602, "invalid_params", "give cpu, memory, gpu, or reset: true")
         }
         const resized = await withEngine(
           root,
@@ -813,6 +999,7 @@ export const runBridge = async (): Promise<number> => {
             e.resize(name, {
               ...(cpu !== undefined ? { cpu } : {}),
               ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+              ...(gpu !== undefined ? { gpu } : {}),
               ...(reset ? { reset: true } : {}),
               wake,
               ...(waitSetup ? { waitSetup: true } : {}),
@@ -866,10 +1053,66 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const repo = optString(params, "repo")
+        const image = optString(params, "image")
+        const rawVolumes = params.volumes
+        const volumes: VolumeMountSpec[] | undefined = Array.isArray(rawVolumes)
+          ? rawVolumes.map((item) => {
+              const o = asObject(item, "volume")
+              return {
+                name: needString(o, "name"),
+                mountPath: needString(o, "mountPath"),
+                ...(optBool(o, "readOnly") !== undefined ? { readOnly: optBool(o, "readOnly") } : {}),
+                ...(optString(o, "subPath") !== undefined ? { subPath: optString(o, "subPath") } : {}),
+              }
+            })
+          : undefined
+        const rawS3 = params.s3Mounts
+        const s3Mounts: S3MountSpec[] | undefined = Array.isArray(rawS3)
+          ? rawS3.map((item) => {
+              const o = asObject(item, "s3Mount")
+              const fmt = optString(o, "format")
+              if (fmt !== undefined && fmt !== "auto" && fmt !== "rafs" && fmt !== "raw") {
+                throw rpcError(-32602, "invalid_params", `s3Mount.format must be auto, rafs, or raw, got ${JSON.stringify(fmt)}`)
+              }
+              return normalizeS3Mount({
+                bucket: needString(o, "bucket"),
+                mountPath: needString(o, "mountPath"),
+                readOnly: optBool(o, "readOnly") ?? true,
+                ...(optString(o, "prefix") !== undefined ? { prefix: optString(o, "prefix") } : {}),
+                ...(optString(o, "key") !== undefined ? { key: optString(o, "key") } : {}),
+                ...(optString(o, "secret") !== undefined ? { secret: optString(o, "secret") } : {}),
+                ...(fmt ? { format: fmt } : {}),
+              })
+            })
+          : undefined
+        const gpu = optGpuParam(params)
+        const timeoutSeconds = optTimeoutSecondsParam(params)
+        const idleMinutes = optIdleMinutesParam(params)
+        const workdir = optString(params, "workdir")
+        const blockNetwork = optBool(params, "blockNetwork")
+        const egressAllow = optStringArray(params, "egressAllow")
         const askedProvider = optString(params, "provider")
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const providerName = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
-        return await withEngine(root, profileName, (e) => e.plan(name, repo ? { repo } : {}), providerName, id)
+        return await withEngine(
+          root,
+          profileName,
+          (e) =>
+            e.plan(name, {
+              ...(repo ? { repo } : {}),
+              ...(image !== undefined ? { image } : {}),
+              ...(volumes?.length ? { volumes } : {}),
+              ...(s3Mounts?.length ? { s3Mounts } : {}),
+              ...(gpu !== undefined ? { gpu } : {}),
+              ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+              ...(idleMinutes !== undefined ? { idleMinutes } : {}),
+              ...(workdir !== undefined ? { workdir } : {}),
+              ...(blockNetwork !== undefined ? { blockNetwork } : {}),
+              ...(egressAllow !== undefined ? { egressAllow } : {}),
+            }),
+          providerName,
+          id,
+        )
       }
       case "sandbox.setup": {
         const root = await getRoot()
@@ -916,7 +1159,15 @@ export const runBridge = async (): Promise<number> => {
         const command = needString(params, "command")
         const cwd = optString(params, "cwd")
         const timeoutSeconds = optNumber(params, "timeoutSeconds")
-        const stdin = optString(params, "stdin")
+        const stdinText = optString(params, "stdin")
+        const stdinBase64 = optString(params, "stdinBase64")
+        if (stdinText !== undefined && stdinBase64 !== undefined) {
+          throw rpcError(-32602, "invalid_params", "pass either stdin or stdinBase64, not both")
+        }
+        const stdin: string | Uint8Array | undefined =
+          stdinBase64 !== undefined ? new Uint8Array(Buffer.from(stdinBase64, "base64")) : stdinText
+        const env = optExecEnv(params)
+        const user = optExecUser(params)
         const stream = optBool(params, "stream") ?? false
         if (cwd !== undefined && cwd === "") throw rpcError(-32602, "invalid_params", "cwd must not be empty")
         if (timeoutSeconds !== undefined && timeoutSeconds <= 0) {
@@ -931,6 +1182,8 @@ export const runBridge = async (): Promise<number> => {
             e.exec(name, command, {
               ...(cwd !== undefined ? { cwd } : {}),
               ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+              ...(env !== undefined ? { env } : {}),
+              ...(user !== undefined ? { user } : {}),
               ...(stdin !== undefined ? { stdin } : {}),
               ...(stream
                 ? {
@@ -955,6 +1208,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 120
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const script =
@@ -962,7 +1216,13 @@ export const runBridge = async (): Promise<number> => {
           `if [ -d "$p" ]; then exit 67; fi\n` +
           `if [ ! -e "$p" ]; then exit 66; fi\n` +
           `base64 < "$p" | tr -d '\\n'`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code === 66) throw rpcError(-32001, "not_found", `no such file in ${name}: ${path}`)
         if (out.code === 67) throw rpcError(-32602, "invalid_params", `path in ${name} is a directory: ${path}`)
         if (out.code !== 0) {
@@ -976,6 +1236,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const rawB64 = params.contentBase64
         if (typeof rawB64 !== "string") throw rpcError(-32602, "invalid_params", "contentBase64 must be a string")
         const mode = optString(params, "mode")
@@ -993,7 +1254,7 @@ export const runBridge = async (): Promise<number> => {
         const out = await withEngine(
           root,
           profileName,
-          (e) => e.exec(name, script, { stdin: cleanB64, timeoutSeconds }),
+          (e) => e.exec(name, script, { stdin: cleanB64, timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
           madeOn(root, name),
           id,
         )
@@ -1006,6 +1267,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 60
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const script =
@@ -1015,7 +1277,13 @@ export const runBridge = async (): Promise<number> => {
           `elif [ -e "$p" ] || [ -L "$p" ]; then printf 'other|0\\n'\n` +
           `else printf 'missing|0\\n'\n` +
           `fi`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code !== 0) {
           throw fail(`stating ${path} in ${name}: ${(out.stderr || out.stdout).trim() || `exit ${out.code}`}`)
         }
@@ -1034,6 +1302,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 60
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const script =
@@ -1051,7 +1320,13 @@ export const runBridge = async (): Promise<number> => {
           `    printf 'o\\t0\\t%s\\n' "$n"\n` +
           `  fi\n` +
           `done`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code === 66) throw rpcError(-32001, "not_found", `no such directory in ${name}: ${path}`)
         if (out.code === 67) throw rpcError(-32602, "invalid_params", `path in ${name} is not a directory: ${path}`)
         if (out.code !== 0) {
@@ -1075,6 +1350,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         if (path === "/") throw rpcError(-32602, "invalid_params", "refusing to remove /")
         const recursive = optBool(params, "recursive") ?? false
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 60
@@ -1083,12 +1359,151 @@ export const runBridge = async (): Promise<number> => {
           `p=${sq(path)}\n` +
           `if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf '0\\n'; exit 0; fi\n` +
           `rm -${recursive ? "rf" : "f"} "$p" && printf '1\\n'`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code !== 0) {
           throw fail(`removing ${path} in ${name}: ${(out.stderr || out.stdout).trim() || `exit ${out.code}`}`)
         }
         const removed = out.stdout.trim().split("\n").pop() === "1"
         return { path, removed }
+      }
+      case "file.write.open": {
+        const root = await getRoot()
+        const name = needString(params, "name")
+        const path = needString(params, "path")
+        const user = optExecUser(params)
+        const mode = optString(params, "mode")
+        if (mode !== undefined && !/^[0-7]{3,4}$/.test(mode)) {
+          throw rpcError(-32602, "invalid_params", `mode must be octal like "644" or "0755", not ${JSON.stringify(mode)}`)
+        }
+        const mkdir = optBool(params, "mkdir") ?? true
+        const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 600
+        const profileName = pickProfile(root, optString(params, "profile"), name)
+        const stream = await withEngine(
+          root,
+          profileName,
+          (e) => e.openFileWrite(name, path, { mkdir, timeoutSeconds, ...(mode ? { mode } : {}), ...(user ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
+        const handleId = randomBytes(12).toString("hex")
+        const entry = {
+          path,
+          stream,
+          nextSeq: 0,
+          received: 0,
+          chain: Promise.resolve(),
+          timer: setTimeout(() => {
+            if (openFileWrites.delete(handleId)) void stream.abort().catch(() => {})
+          }, FILE_WRITE_IDLE_MS),
+        }
+        entry.timer.unref?.()
+        openFileWrites.set(handleId, entry)
+        return { handleId }
+      }
+      case "file.write.chunk": {
+        const handleId = needString(params, "handleId")
+        const entry = openFileWrites.get(handleId)
+        if (!entry) throw rpcError(-32001, "not_found", `no open file write handle: ${handleId}`)
+        const seq = params.seq
+        if (typeof seq !== "number" || !Number.isInteger(seq) || seq !== entry.nextSeq) {
+          throw rpcError(-32602, "invalid_params", `expected chunk seq ${entry.nextSeq}, got ${JSON.stringify(seq)}`)
+        }
+        const rawB64 = params.dataBase64
+        if (typeof rawB64 !== "string") throw rpcError(-32602, "invalid_params", "dataBase64 must be a string")
+        const chunk = new Uint8Array(Buffer.from(rawB64, "base64"))
+        entry.nextSeq++
+        entry.received += chunk.byteLength
+        const received = entry.received
+        armWriteTimer(handleId, entry)
+        const writeTask = entry.chain.then(() => entry.stream.write(chunk))
+        entry.chain = writeTask.catch(() => {})
+        await writeTask
+        return { ok: true, received }
+      }
+      case "file.write.close": {
+        const handleId = needString(params, "handleId")
+        const entry = openFileWrites.get(handleId)
+        if (!entry) throw rpcError(-32001, "not_found", `no open file write handle: ${handleId}`)
+        openFileWrites.delete(handleId)
+        clearTimeout(entry.timer)
+        const abort = optBool(params, "abort") ?? false
+        if (abort) {
+          await entry.chain.catch(() => {})
+          await entry.stream.abort().catch(() => {})
+          return { path: entry.path, size: 0, aborted: true }
+        }
+        await entry.chain
+        const res = await entry.stream.close()
+        return { path: entry.path, size: res.size, aborted: false }
+      }
+      case "file.read.stream": {
+        const root = await getRoot()
+        const name = needString(params, "name")
+        const path = needString(params, "path")
+        const user = optExecUser(params)
+        const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 600
+        const chunkSize = Math.max(4096, Math.min(1024 * 1024, Math.floor(optNumber(params, "chunkSize") ?? 256 * 1024)))
+        const profileName = pickProfile(root, optString(params, "profile"), name)
+        const ac = new AbortController()
+        const key = idKey(id)
+        activeAborts.set(key, ac)
+        try {
+          const readable = await withEngine(
+            root,
+            profileName,
+            (e) => e.readFileStream(name, path, { timeoutSeconds, ...(user ? { user } : {}) }),
+            madeOn(root, name),
+            id,
+          )
+          const reader = readable.getReader()
+          let total = 0
+          let pending = new Uint8Array(0)
+          try {
+            for (;;) {
+              if (ac.signal.aborted) {
+                await reader.cancel().catch(() => {})
+                throw rpcError(-32000, "cancelled", "request cancelled")
+              }
+              const { value, done } = await reader.read()
+              if (value && value.byteLength > 0) {
+                const merged = new Uint8Array(pending.byteLength + value.byteLength)
+                merged.set(pending, 0)
+                merged.set(value, pending.byteLength)
+                let off = 0
+                while (merged.byteLength - off >= chunkSize) {
+                  const slice = merged.subarray(off, off + chunkSize)
+                  await sendStream(id, "data", Buffer.from(slice).toString("base64"))
+                  total += slice.byteLength
+                  off += chunkSize
+                }
+                pending = merged.subarray(off)
+              }
+              if (done) {
+                if (pending.byteLength > 0) {
+                  await sendStream(id, "data", Buffer.from(pending).toString("base64"))
+                  total += pending.byteLength
+                }
+                break
+              }
+            }
+          } finally {
+            reader.releaseLock()
+          }
+          return { path, size: total }
+        } catch (cause) {
+          const msg = text(cause)
+          if (msg.includes("no such file")) throw rpcError(-32001, "not_found", msg)
+          if (msg.includes("is a directory")) throw rpcError(-32602, "invalid_params", msg)
+          throw cause
+        } finally {
+          activeAborts.delete(key)
+        }
       }
       case "command.run": {
         const root = await getRoot()
@@ -1113,6 +1528,44 @@ export const runBridge = async (): Promise<number> => {
         }
         return await invokePluginCommand(root, profileName, words, positionals, valuesObj, provider, id)
       }
+      case "image.build": {
+        const root = await getRoot()
+        const profileName = pickProfile(root, optString(params, "profile"))
+        const providerName = optString(params, "provider")
+        const base = optString(params, "base")
+        const commands = optStringArray(params, "commands")
+        return await withEngine(
+          root,
+          profileName,
+          (e) =>
+            e.buildCustomImage({
+              ...(base !== undefined ? { base } : {}),
+              ...(commands !== undefined ? { commands } : {}),
+            }),
+          providerName,
+          id,
+        )
+      }
+      case "image.rm": {
+        const root = await getRoot()
+        const profileName = pickProfile(root, optString(params, "profile"))
+        const providerName = optString(params, "provider")
+        const imageId = needString(params, "imageId")
+        return await withEngine(root, profileName, (e) => e.rmCustomImage(imageId), providerName, id)
+      }
+      case "dataset.push": {
+        const localDir = needString(params, "localDir")
+        const target = needString(params, "target")
+        const fmt = optString(params, "format")
+        if (fmt !== undefined && fmt !== "rafs" && fmt !== "raw") {
+          throw rpcError(-32602, "invalid_params", `format must be "rafs" or "raw", got ${JSON.stringify(fmt)}`)
+        }
+        const modalOpts = target.trim().startsWith("modal-volume://") ? resolveModalDatasetOptions(optString(params, "profile")) : undefined
+        return await pushDatasetLocal(localDir, target, {
+          ...(fmt ? { format: fmt } : {}),
+          ...(modalOpts ? { modal: modalOpts } : {}),
+        })
+      }
       case "reserve.create": {
         const root = await getRoot()
         const count = params.count
@@ -1124,7 +1577,28 @@ export const runBridge = async (): Promise<number> => {
         const warm = optBool(params, "warm") ?? false
         const key = optString(params, "key")
         const noImage = optBool(params, "noImage") ?? false
+        const providerName = optString(params, "provider")
         const profileName = pickProfile(root, optString(params, "profile"))
+        let imageId: string | undefined
+        if (params.image !== undefined && params.image !== null) {
+          if (typeof params.image === "string") {
+            imageId = params.image
+          } else if (typeof params.image === "object" && !Array.isArray(params.image)) {
+            const imgObj = params.image as Record<string, unknown>
+            const base = optString(imgObj, "base")
+            const commands = optStringArray(imgObj, "commands")
+            const built = await withEngine(
+              root,
+              profileName,
+              (e) => e.buildCustomImage({ ...(base !== undefined ? { base } : {}), ...(commands !== undefined ? { commands } : {}) }),
+              providerName,
+              id,
+            )
+            imageId = built.imageId
+          } else {
+            throw rpcError(-32602, "invalid_params", "image must be an image ID string or { base?, commands? } object")
+          }
+        }
         const res = await invokePluginCommand(
           root,
           profileName,
@@ -1136,10 +1610,11 @@ export const runBridge = async (): Promise<number> => {
             ...(wait ? { wait: true } : {}),
             ...(warm ? { warm: true } : {}),
             ...(key !== undefined ? { key } : {}),
+            ...(imageId !== undefined ? { "image-id": imageId } : {}),
             ...(noImage ? { "no-image": true } : {}),
             json: true,
           },
-          undefined,
+          providerName,
           id,
         )
         if (!res.json || typeof res.json !== "object") {
@@ -1209,6 +1684,27 @@ export const runBridge = async (): Promise<number> => {
       ac.abort()
     }
     await Promise.allSettled([...inFlight])
+    // Abort any dangling streaming file uploads.
+    const writes = [...openFileWrites.values()]
+    openFileWrites.clear()
+    await Promise.allSettled(
+      writes.map((entry) => {
+        clearTimeout(entry.timer)
+        return entry.stream.abort()
+      }),
+    )
+    // Best-effort reap of ephemeral sandboxes owned by this bridge session (handles client crash/EOF).
+    if (ephemeralOwned.size > 0 && cachedRoot) {
+      const toReap = [...ephemeralOwned]
+      ephemeralOwned.clear()
+      await Promise.allSettled(
+        toReap.map(async (sbName) => {
+          const rec = store.get(sbName)
+          if (!rec) return
+          await withEngine(cachedRoot!, rec.profile, (e) => e.rm(sbName, { force: true }), madeOn(cachedRoot!, sbName)).catch(() => undefined)
+        }),
+      )
+    }
     await disposeRuntimes()
     await releaseHeld().catch(() => undefined)
     await writeChain.catch(() => undefined)

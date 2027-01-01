@@ -217,13 +217,15 @@ esac
 
 // ---------------------------------------------------------------- Modal
 
-describe("Modal rejects volumes and [cache]", () => {
-  test("Modal provider has no volumes capability and refuses [cache] / volume mounts", async () => {
+describe("Modal rejects subPath volumes and [cache]", () => {
+  test("Modal provider has volumes and mounts.s3 but no volumes.subPath capability, so it refuses [cache]", async () => {
     const def = modal({ profile: "m" })
     const provider = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
-    expect(provider.capabilities.has("volumes")).toBe(false)
+    expect(provider.capabilities.has("volumes")).toBe(true)
+    expect(provider.capabilities.has("mounts.s3")).toBe(true)
+    expect(provider.capabilities.has("volumes.subPath")).toBe(false)
     expect(await refused(makeEngine({ name: "m", base: "m", dir: PROFILE_DIR, provider: def, plugins: [cache()], settings: SETTINGS, shared: false, source: "" }, new Store(":memory:")).pipe(Effect.provide(def.layer)))).toBe(
-      'profile m: the cache plugin needs "volumes", which the modal provider doesn\'t have',
+      'profile m: the cache plugin needs "volumes.subPath", which the modal provider doesn\'t have',
     )
   })
 })
@@ -254,7 +256,7 @@ describe("the cache plugin", () => {
 
   test("the defaults: volume sbx-cache at /mnt/sbx-cache, for a provider that has volumes", () => {
     const plugin = cache()
-    expect(plugin).toMatchObject({ id: "cache", kind: "tool", requires: ["volumes"] })
+    expect(plugin).toMatchObject({ id: "cache", kind: "tool", requires: ["volumes", "volumes.subPath"] })
     expect(pkgCacheEnv("/mnt/sbx-cache").UV_CACHE_DIR).toBe("/mnt/sbx-cache/pkg/uv")
     expect(() => cache({ mountPath: "relative/path" })).toThrow("mount_path is an absolute path")
   })

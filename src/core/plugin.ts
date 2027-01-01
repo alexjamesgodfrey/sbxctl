@@ -33,10 +33,13 @@ export type Capability =
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
   | "volumes" // persistent named volumes mounted into sandboxes
+  | "volumes.subPath" // mounting a single subdirectory of a named volume
+  | "mounts.s3" // mounting S3 buckets/prefixes (or .rafs datasets on Nitro) into sandboxes
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
   | "images" // images built ahead of a sandbox (`buildImage`), each of which any number of sandboxes start from
   | "egress.allowlist" // a sandbox can be held to a list of destinations, everything else refused outside it
+  | "gpu" // GPU accelerators attached to sandboxes
 
 /**
  * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
@@ -123,6 +126,21 @@ export interface VolumeMountSpec {
   readonly subPath?: string
 }
 
+export interface S3MountSpec {
+  readonly bucket: string
+  /** Optional prefix or `.rafs` object key inside the bucket. */
+  readonly prefix?: string
+  /** Optional explicit `.rafs` object key (takes precedence over `prefix`). */
+  readonly key?: string
+  /** Absolute path inside the sandbox. */
+  readonly mountPath: string
+  readonly readOnly: boolean
+  /** Optional provider secret containing S3 credentials (Modal CloudBucketMount). */
+  readonly secret?: string
+  /** Dataset format hint (`"auto"` probes `.rafs` on Nitro; `"raw"` requires Modal/Docker). */
+  readonly format?: "auto" | "rafs" | "raw"
+}
+
 export const VOLUME_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
 /** What a sandbox's instance is created with, on every wake. Never holds a credential. */
@@ -132,6 +150,8 @@ export interface SandboxSpec {
   readonly sidecars: ReadonlyArray<SidecarSpec>
   /** Volumes to mount (capability `volumes`). */
   readonly volumes?: ReadonlyArray<VolumeMountSpec>
+  /** S3 bucket/prefix or `.rafs` dataset mounts (capability `mounts.s3`). */
+  readonly s3Mounts?: ReadonlyArray<S3MountSpec>
   readonly runtime?: "gvisor" | "vm"
   /** Ports the provider should publish as public tunnels (capability `tunnels`). */
   readonly ports?: ReadonlyArray<number>
@@ -451,7 +471,7 @@ export interface ExecResult {
 export interface Instance {
   readonly id: string
   /** Run a shell command (bash -c). Never throws on a non-zero exit. */
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }) => Promise<ExecResult>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void }) => Promise<ExecResult>
   /** Public URL of a port the provider publishes (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Promise<string>
   /** A token that lets one client through the provider's proxy to `port` of this instance, and
@@ -507,6 +527,7 @@ export interface CoreSettings {
   readonly idleMinutes: number
   readonly keepSnapshots: number
   readonly region?: string
+  readonly gpu?: string
   readonly runtime?: "gvisor" | "vm"
   /** Who sees sandboxes on a shared control plane: `"profile"` (everyone admitted) or `"owner"` (owner + admins only). */
   readonly visibility?: "profile" | "owner"
@@ -538,6 +559,10 @@ export interface CoreSettings {
   /** Dockerfile commands added to the sandbox image, after everything the plugins add: the
    * slow, rarely changing installs that would otherwise run in every new sandbox's setup. */
   readonly image: ReadonlyArray<string>
+  /** True (default): allow ad-hoc per-task image builds via `sbx bridge` / SDK `build_image`. */
+  readonly adHocImages?: boolean
+  /** Allowed S3 bucket or bucket/prefix patterns for per-sandbox S3 mounts (`[mounts] s3_allow`). */
+  readonly s3Allow?: ReadonlyArray<string>
   /** Ports people open from outside the sandbox, at stable addresses. */
   readonly ports: ReadonlyArray<PublishedPort>
   /** What differs in a preview (`sbx preview`): a sandbox for one branch, to look at the running app. */
@@ -646,6 +671,10 @@ export interface SandboxInfo {
   readonly unattended?: boolean
   /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
   readonly skipStart?: boolean
+  /** Per-sandbox idle timeout override in minutes (`0` disables idle sleep). */
+  readonly idleMinutes?: number
+  /** Per-sandbox lifetime timeout override in seconds. */
+  readonly timeoutSeconds?: number
   /** The delegator it was made for (core/delegation.ts): it acts as no person, so no person's own
    * credential (a `{person}` secret, a GitHub token, a role per person) is ever loaded for it,
    * whatever name its owner has. */

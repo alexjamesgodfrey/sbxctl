@@ -64,6 +64,38 @@ class TestMounts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Mount.from_bytes(b"a", "")
 
+            # Creation-time volume & S3 mounts
+            from sbxctl._mounts import partition_mounts
+
+            m_vol = Mount.from_volume("weights", "/mnt/weights", read_only=True, sub_path="v1")
+            self.assertEqual(m_vol.kind, "volume")
+            self.assertEqual(m_vol.name, "weights")
+            self.assertTrue(m_vol.read_only)
+            self.assertEqual(m_vol.sub_path, "v1")
+
+            m_s3_prefix = Mount.from_s3("s3://acme-data/evals/v1/", "/mnt/evals", read_only=True, format="auto")
+            self.assertEqual(m_s3_prefix.kind, "s3")
+            self.assertEqual(m_s3_prefix.bucket, "acme-data")
+            self.assertEqual(m_s3_prefix.prefix, "evals/v1")
+            self.assertIsNone(m_s3_prefix.key)
+
+            m_s3_rafs = Mount.from_s3("s3://acme-data/evals/v1.rafs", "/mnt/rafs", read_only=True)
+            self.assertEqual(m_s3_rafs.key, "evals/v1.rafs")
+
+            with self.assertRaises(ValueError):
+                Mount.from_volume("", "/mnt/w")
+            with self.assertRaises(ValueError):
+                Mount.from_volume("w", "relative")
+            with self.assertRaises(ValueError):
+                Mount.from_s3("https://acme-data/evals", "/mnt/e")
+            with self.assertRaises(ValueError):
+                Mount.from_s3("s3://acme-data/evals", "relative")
+
+            vols, s3s, uploads = partition_mounts([m_vol, m_s3_rafs, m_bytes])
+            self.assertEqual(vols, [{"name": "weights", "mountPath": "/mnt/weights", "readOnly": True, "subPath": "v1"}])
+            self.assertEqual(s3s, [{"bucket": "acme-data", "mountPath": "/mnt/rafs", "readOnly": True, "prefix": "evals/v1.rafs", "key": "evals/v1.rafs"}])
+            self.assertEqual(uploads, (m_bytes,))
+
     def test_normalize_mounts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

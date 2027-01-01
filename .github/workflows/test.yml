@@ -60,15 +60,32 @@ jobs:
       # The runner is slower than a laptop: a test that runs sbx many times gets more time.
       - run: bun run test --shard=${{ matrix.shard }}/6
 
+  python-sdk:
+    name: python sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/sync-sdk-version.ts --check
+      - run: python3 -m pip install -e sdk/python
+      - run: SBX_BIN="$PWD/src/cli.ts" python3 -W error::ResourceWarning -m unittest discover -s sdk/python/tests -v
+
   # The one check to wait for: all of the above.
   test:
     name: test (ubuntu-latest)
     if: always()
-    needs: [types, shard]
+    needs: [types, shard, python-sdk]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "${{ needs.types.result }} ${{ needs.shard.result }}" = "success success"
+      - run: test "${{ needs.types.result }} ${{ needs.shard.result }} ${{ needs.python-sdk.result }}" = "success success success"
 
   # The plugin matrix's boot tier (test/matrix/boot.ts): every stack's boot scripts, run in a
   # container of their own each. Its image is made once on the runner (a minute or two).

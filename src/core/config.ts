@@ -228,6 +228,7 @@ export interface ProfileInput {
   readonly idleMinutes?: number
   readonly keepSnapshots?: number
   readonly region?: string
+  readonly gpu?: string
   readonly runtime?: "gvisor" | "vm"
   readonly visibility?: "profile" | "owner"
   /** Default tags seeded onto new sandboxes of this profile and shown on the dashboard; `""` clears an inherited default, and per-sandbox `sbx tag` wins. */
@@ -261,6 +262,10 @@ export interface ProfileInput {
   /** Dockerfile commands for the sandbox image, e.g. `"RUN apt-get install -y musl-tools"`:
    * slow installs every new sandbox would otherwise repeat in its setup script. */
   readonly image?: ReadonlyArray<string>
+  /** Allow ad-hoc per-task custom images (`[image] ad_hoc`, default true). */
+  readonly adHocImages?: boolean
+  /** Allowed S3 buckets or bucket/prefix entries (`[mounts] s3_allow`). */
+  readonly s3Allow?: ReadonlyArray<string>
   /** Ports people open from outside a sandbox, e.g. a dev server: `{ name: "web", port: 3000 }`. */
   readonly ports?: ReadonlyArray<PublishedPort>
   /** What differs in the sandboxes `sbx preview` makes, one per branch. */
@@ -332,14 +337,18 @@ const checkedPanes = (refuse: (message: string) => never, panes: Panes, what = "
   return Object.fromEntries(Object.entries(panes).map(([repo, list]) => [repo, list.map((p) => ({ label: p.label, command: p.command.trim() }))]))
 }
 
-const DOCKERFILE_RE = /^(RUN|ENV|WORKDIR|ARG|SHELL|USER) /
-const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArray<string>) => {
+export const DOCKERFILE_RE = /^(RUN|ENV|WORKDIR|ARG|SHELL|USER) /
+export const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArray<string>) => {
   if (!Array.isArray(commands)) refuse(`image must be a list of Dockerfile commands, got ${JSON.stringify(commands)}`)
+  const out: string[] = []
   for (const command of commands) {
     // No COPY or ADD: the image is built by the provider, without any files of yours.
-    if (typeof command !== "string" || !DOCKERFILE_RE.test(command)) refuse(`an image command starts with RUN, ENV, WORKDIR, ARG, SHELL or USER, got ${JSON.stringify(command)}`)
+    if (typeof command !== "string" || command.includes("\0") || !DOCKERFILE_RE.test(command.trim())) {
+      refuse(`an image command starts with RUN, ENV, WORKDIR, ARG, SHELL or USER, got ${JSON.stringify(command)}`)
+    }
+    out.push(command.trim())
   }
-  return [...commands]
+  return out
 }
 
 /** Fill in defaults and check what can be checked without talking to anything. */
@@ -423,6 +432,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (!isGitCloneMode(gitClone)) refuse(`git.clone is "full", "thin" or "blobless", not ${JSON.stringify(gitClone)}`)
   const welcome = { ...defaults.welcome, ...input.welcome }
   const region = pick("region") ?? from("region")
+  const gpu = pick("gpu") ?? from("gpu")
   const runtime = pick("runtime") ?? from("runtime")
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
   const repos = pick("repos") ?? from("repos") ?? []
@@ -501,6 +511,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       idleMinutes: pick("idleMinutes") ?? from("idleMinutes") ?? 30,
       keepSnapshots: pick("keepSnapshots") ?? from("keepSnapshots") ?? 2,
       ...(region ? { region } : {}),
+      ...(gpu ? { gpu } : {}),
       ...(runtime ? { runtime } : {}),
       visibility,
       ...(Object.keys(tags).length ? { tags } : {}),
@@ -542,6 +553,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       repos,
       repoPanes,
       image: checkedImage(refuse, pick("image") ?? from("image") ?? []),
+      ...(pick("adHocImages") !== undefined || from("adHocImages") !== undefined ? { adHocImages: pick("adHocImages") ?? from("adHocImages") } : {}),
+      ...((pick("s3Allow") ?? from("s3Allow"))?.length ? { s3Allow: pick("s3Allow") ?? from("s3Allow") } : {}),
       ports: checkedPorts(pick("ports") ?? from("ports") ?? []),
       preview: {
         ...(preview.idleMinutes ? { idleMinutes: preview.idleMinutes } : {}),

@@ -12,9 +12,10 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, Mapping, Optional, Sequence
 
-from ._mounts import MountSpec, apply_mounts_async, apply_mounts_sync, normalize_mounts
+from ._image import Image
+from ._mounts import MountSpec, apply_mounts_async, apply_mounts_sync, normalize_mounts, partition_mounts
 from .errors import SbxPoolExhaustedError
-from .types import PoolStats
+from .types import BuiltImage, PoolStats
 
 if TYPE_CHECKING:
     from ._async_client import AsyncSandbox, AsyncSandboxInstance
@@ -65,7 +66,20 @@ class SandboxPool:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         wait_setup: bool = False,
         on_release: str = "reuse",
         on_exit: str = "rm",
@@ -79,6 +93,8 @@ class SandboxPool:
         resume: bool = False,
         prefix: str = "pool",
     ) -> None:
+        if timeout is not None and sandbox_timeout is not None:
+            raise ValueError("pass either timeout or sandbox_timeout, not both")
         _validate_pool_args(size, max_size, on_release, on_exit, max_concurrency)
         self._client = client
         self.size = size
@@ -89,7 +105,20 @@ class SandboxPool:
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
+        self._resolved_image: Optional[str] = image.image_id if isinstance(image, BuiltImage) else (image if isinstance(image, str) else None)
         self.reserve_key = reserve_key
+        self.cpu = cpu
+        self.memory = memory
+        self.gpu = gpu
+        self.timeout = timeout if timeout is not None else sandbox_timeout
+        self.idle_timeout = idle_timeout
+        self.workdir = workdir
+        self.block_network = block_network
+        self.egress_allow = tuple(egress_allow) if egress_allow is not None else None
+        self.ephemeral = ephemeral
+        self.no_snapshot = no_snapshot
+        self.ttl = ttl
         self.wait_setup = wait_setup
         self.on_release = on_release
         self.on_exit = on_exit
@@ -126,6 +155,8 @@ class SandboxPool:
     def _boot_one(self, *, state: str) -> SandboxInstance:
         sb_name = _make_sandbox_name(self.prefix)
         up_fn = getattr(self._client, "_up_raw", self._client.up)
+        volumes, s3_mounts, upload_mounts = partition_mounts(self.mounts)
+        eff_image = self._resolved_image if self._resolved_image is not None else self.image
         box = up_fn(
             sb_name,
             profile=self.profile,
@@ -138,11 +169,25 @@ class SandboxPool:
             pair=False,
             open=False,
             **({"clone": self.clone} if self.clone is not None else {}),
+            **({"image": eff_image} if eff_image is not None else {}),
+            **({"volumes": volumes} if volumes else {}),
+            **({"s3_mounts": s3_mounts} if s3_mounts else {}),
             **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
+            **({"cpu": self.cpu} if self.cpu is not None else {}),
+            **({"memory": self.memory} if self.memory is not None else {}),
+            **({"gpu": self.gpu} if self.gpu is not None else {}),
+            **({"timeout": self.timeout} if self.timeout is not None else {}),
+            **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+            **({"workdir": self.workdir} if self.workdir is not None else {}),
+            **({"block_network": self.block_network} if self.block_network is not None else {}),
+            **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+            **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+            **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+            **({"ttl": self.ttl} if self.ttl is not None else {}),
         )
-        if self.mounts:
+        if upload_mounts:
             try:
-                apply_mounts_sync(box, self.mounts)
+                apply_mounts_sync(box, upload_mounts)
             except BaseException:
                 self._dispose_box(box, "rm")
                 raise
@@ -207,6 +252,10 @@ class SandboxPool:
             if self._started:
                 return self
             self._started = True
+
+        if isinstance(self.image, Image) and self._resolved_image is None:
+            built = self._client.build_image(self.image, profile=self.profile, provider=self.provider)
+            self._resolved_image = built.image_id
 
         adopted_awake: list[SandboxInstance] = []
         to_wake: list[SandboxInstance] = []
@@ -538,7 +587,20 @@ class AsyncSandboxPool:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
+        gpu: Optional[str] = None,
+        timeout: Optional[str | int | float] = None,
+        sandbox_timeout: Optional[str | int | float] = None,
+        idle_timeout: Optional[str | int | float] = None,
+        workdir: Optional[str] = None,
+        block_network: Optional[bool] = None,
+        egress_allow: Optional[Sequence[str]] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         wait_setup: bool = False,
         on_release: str = "reuse",
         on_exit: str = "rm",
@@ -552,6 +614,8 @@ class AsyncSandboxPool:
         resume: bool = False,
         prefix: str = "pool",
     ) -> None:
+        if timeout is not None and sandbox_timeout is not None:
+            raise ValueError("pass either timeout or sandbox_timeout, not both")
         _validate_pool_args(size, max_size, on_release, on_exit, max_concurrency)
         self._client = client
         self.size = size
@@ -562,7 +626,20 @@ class AsyncSandboxPool:
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
+        self._resolved_image: Optional[str] = image.image_id if isinstance(image, BuiltImage) else (image if isinstance(image, str) else None)
         self.reserve_key = reserve_key
+        self.cpu = cpu
+        self.memory = memory
+        self.gpu = gpu
+        self.timeout = timeout if timeout is not None else sandbox_timeout
+        self.idle_timeout = idle_timeout
+        self.workdir = workdir
+        self.block_network = block_network
+        self.egress_allow = tuple(egress_allow) if egress_allow is not None else None
+        self.ephemeral = ephemeral
+        self.no_snapshot = no_snapshot
+        self.ttl = ttl
         self.wait_setup = wait_setup
         self.on_release = on_release
         self.on_exit = on_exit
@@ -603,6 +680,8 @@ class AsyncSandboxPool:
         sb_name = _make_sandbox_name(self.prefix)
         async with self._sem:
             up_fn = getattr(self._client, "_up_raw", self._client.up)
+            volumes, s3_mounts, upload_mounts = partition_mounts(self.mounts)
+            eff_image = self._resolved_image if self._resolved_image is not None else self.image
             box = await up_fn(
                 sb_name,
                 profile=self.profile,
@@ -615,11 +694,25 @@ class AsyncSandboxPool:
                 pair=False,
                 open=False,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": eff_image} if eff_image is not None else {}),
+                **({"volumes": volumes} if volumes else {}),
+                **({"s3_mounts": s3_mounts} if s3_mounts else {}),
                 **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
+                **({"cpu": self.cpu} if self.cpu is not None else {}),
+                **({"memory": self.memory} if self.memory is not None else {}),
+                **({"gpu": self.gpu} if self.gpu is not None else {}),
+                **({"timeout": self.timeout} if self.timeout is not None else {}),
+                **({"idle_timeout": self.idle_timeout} if self.idle_timeout is not None else {}),
+                **({"workdir": self.workdir} if self.workdir is not None else {}),
+                **({"block_network": self.block_network} if self.block_network is not None else {}),
+                **({"egress_allow": self.egress_allow} if self.egress_allow is not None else {}),
+                **({"ephemeral": self.ephemeral} if self.ephemeral is not None else {}),
+                **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
+                **({"ttl": self.ttl} if self.ttl is not None else {}),
             )
-            if self.mounts:
+            if upload_mounts:
                 try:
-                    await apply_mounts_async(box, self.mounts)
+                    await apply_mounts_async(box, upload_mounts)
                 except BaseException:
                     await self._dispose_box(box, "rm")
                     raise
@@ -679,6 +772,10 @@ class AsyncSandboxPool:
             if self._started:
                 return self
             self._started = True
+
+        if isinstance(self.image, Image) and self._resolved_image is None:
+            built = await self._client.build_image(self.image, profile=self.profile, provider=self.provider)
+            self._resolved_image = built.image_id
 
         adopted_awake: list[AsyncSandboxInstance] = []
         to_wake: list[AsyncSandboxInstance] = []
